@@ -65,6 +65,43 @@ const comId = (lista) =>
     id: item.id || item.nome || `item_${i}`
   }));
 
+// ===== Reconhecer o cartão/banco citado numa mensagem (mesma lógica do robô do servidor) =====
+const normalizarTexto = (str) => (str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+// Palavras genéricas, que não identificam um cartão nem um banco
+const PALAVRAS_GENERICAS_NOME = new Set([
+  'cartao', 'credito', 'debito', 'pix', 'banco', 'bank', 'conta', 'corrente',
+  'digital', 'poupanca', 'carteira', 'de', 'do', 'da'
+]);
+const tokensDoNome = (nome) =>
+  normalizarTexto(nome).split(/[^a-z0-9]+/).filter(t => t.length >= 2 && !PALAVRAS_GENERICAS_NOME.has(t));
+
+// Acha na lista (cartões ou bancos) o item citado no texto: pelo nome completo ou, quando permitirParcial,
+// por palavras inteiras do nome ("infiniti", "c6"). Retorna { item }, { ambiguo: true } ou {}.
+const acharPorNome = (texto, lista, permitirParcial = true) => {
+  const alvo = ` ${normalizarTexto(texto).replace(/[^a-z0-9]+/g, ' ')} `;
+  let melhor = null;
+  let melhorPontos = 0;
+  let empate = false;
+
+  for (const item of lista) {
+    const nomeNorm = normalizarTexto(item.nome).replace(/[^a-z0-9]+/g, ' ').trim();
+    let pontos = 0;
+    if (nomeNorm && alvo.includes(` ${nomeNorm} `)) {
+      pontos = 100;
+    } else if (permitirParcial) {
+      for (const t of tokensDoNome(item.nome)) {
+        if (alvo.includes(` ${t} `)) pontos += 10;
+      }
+    }
+    if (pontos > melhorPontos) { melhor = item; melhorPontos = pontos; empate = false; }
+    else if (pontos > 0 && pontos === melhorPontos) { empate = true; }
+  }
+
+  if (empate) return { ambiguo: true };
+  return melhor ? { item: melhor } : {};
+};
+
 // Altera uma lista do documento do usuário (bancos, cartoes, contas_fixas) de forma ATÔMICA:
 // lê a versão mais recente no servidor e aplica a mudança em cima dela. Assim, duas abas ou dois aparelhos
 // mexendo ao mesmo tempo (ou um duplo clique) não apagam a alteração um do outro.
@@ -1099,29 +1136,35 @@ export default function App() {
     let cartaoIdentificado = null;
     let bancoIdentificado = null;
 
-    for (const c of cartoes) {
-      const nCartao = c.nome.toLowerCase();
-      const partesNomeCartao = nCartao.split(/\s+/).filter(p => p.length >= 2);
-      if (txtLower.includes(nCartao) || partesNomeCartao.some(parte => txtLower.includes(parte))) {
-        cartaoIdentificado = c.nome;
-        metodo = 'CREDITO';
-        break;
-      }
+    const txtNorm = normalizarTexto(txtLower);
+    const falouCartao = /cartao|credito/.test(txtNorm);
+    const falouPixOuDebito = /\b(pix|debito)\b/.test(txtNorm);
+
+    // Cartão: pelo nome completo, ou por parte do nome quando a pessoa disse "cartão"/"crédito"
+    // (assim "pix c6" não vira cartão)
+    const achadoCartao = acharPorNome(txtNorm, cartoes, falouCartao);
+    if (achadoCartao.item) {
+      cartaoIdentificado = achadoCartao.item.nome;
+      metodo = 'CREDITO';
     }
 
-    for (const b of bancos) {
-      const nBanco = b.nome.toLowerCase();
-      if (txtLower.includes(nBanco) || nBanco.includes(txtLower)) {
-        bancoIdentificado = b.nome;
-        if (!metodo) metodo = /débito|debito/i.test(txtLower) ? 'DEBITO' : 'PIX';
-        break;
+    if (metodo !== 'CREDITO') {
+      // Banco: nome completo; ou parte do nome quando disse pix/débito ("pix c6" -> C6 Bank)
+      let achadoBanco = acharPorNome(txtNorm, bancos, false);
+      if (!achadoBanco.item && falouPixOuDebito) achadoBanco = acharPorNome(txtNorm, bancos, true);
+      if (achadoBanco.item) {
+        bancoIdentificado = achadoBanco.item.nome;
+        if (!metodo) metodo = /\bdebito\b/.test(txtNorm) ? 'DEBITO' : 'PIX';
       }
     }
 
     if (!metodo) {
       if (/crédito|credito|cartão|cartao/i.test(txtLower)) {
-        metodo = 'CREDITO';
-        cartaoIdentificado = cartoes[0]?.nome || 'CREDITO';
+        // Com vários cartões e nenhum identificado, deixa em branco: o sistema pergunta qual
+        if (cartoes.length <= 1) {
+          metodo = 'CREDITO';
+          cartaoIdentificado = cartoes[0]?.nome || 'CREDITO';
+        }
       } else if (/débito|debito/i.test(txtLower)) {
         metodo = 'DEBITO';
       } else if (/pix/i.test(txtLower)) {
@@ -1144,6 +1187,17 @@ export default function App() {
       .replace(bancoIdentificado ? new RegExp(bancoIdentificado, 'gi') : '', '')
       .replace(/\s+/g, ' ')
       .trim();
+
+    if (cartaoIdentificado || bancoIdentificado) {
+      // Tira da descrição as palavras do cartão/banco citados ("festinha c6" -> "festinha")
+      const palavrasNome = new Set([...tokensDoNome(cartaoIdentificado || ''), ...tokensDoNome(bancoIdentificado || '')]);
+      const semNomes = descricao
+        .split(/\s+/)
+        .filter(w => !palavrasNome.has(normalizarTexto(w).replace(/[^a-z0-9]/g, '')))
+        .join(' ')
+        .trim();
+      if (semNomes) descricao = semNomes;
+    }
 
     if (!descricao || descricao.length < 2) descricao = classif.subcategoria || classif.categoria || 'Gasto';
     descricao = descricao.charAt(0).toUpperCase() + descricao.slice(1);
@@ -1333,25 +1387,27 @@ export default function App() {
           let cartaoResp = null;
           let bancoResp = null;
 
-          for (const c of cartoes) {
-            const nCartao = c.nome.toLowerCase();
-            const partes = nCartao.split(/\s+/).filter(p => p.length >= 2);
-            if (txtLower.includes(nCartao) || partes.some(p => txtLower.includes(p))) {
-              metodoResp = 'CREDITO';
-              cartaoResp = c.nome;
-              break;
-            }
+          // Aceita o nome completo ou parte dele ("cartão infiniti", "c6"), sem confundir com "pix c6"
+          const txtNormResp = normalizarTexto(txtLower);
+          const citouOutroMetodo = /\b(pix|debito|dinheiro)\b/.test(txtNormResp);
+          const achadoCartaoResp = acharPorNome(txtNormResp, cartoes, !citouOutroMetodo || /cartao|credito/.test(txtNormResp));
+          if (achadoCartaoResp.item) {
+            metodoResp = 'CREDITO';
+            cartaoResp = achadoCartaoResp.item.nome;
           }
-          for (const b of bancos) {
-            const nBanco = b.nome.toLowerCase();
-            if (txtLower.includes(nBanco) || nBanco.includes(txtLower)) {
-              bancoResp = b.nome;
-              if (!metodoResp) metodoResp = /débito|debito/i.test(txtLower) ? 'DEBITO' : 'PIX';
-              break;
+
+          if (metodoResp !== 'CREDITO') {
+            let achadoBancoResp = acharPorNome(txtNormResp, bancos, false);
+            if (!achadoBancoResp.item) achadoBancoResp = acharPorNome(txtNormResp, bancos, true);
+            if (achadoBancoResp.item) {
+              bancoResp = achadoBancoResp.item.nome;
+              if (!metodoResp) metodoResp = /\bdebito\b/.test(txtNormResp) ? 'DEBITO' : 'PIX';
             }
           }
           if (!metodoResp) {
-            if (/crédito|credito|cartão|cartao/i.test(txtLower)) { metodoResp = 'CREDITO'; cartaoResp = cartoes[0]?.nome || 'CREDITO'; }
+            if (/crédito|credito|cartão|cartao/i.test(txtLower)) {
+              if (cartoes.length <= 1) { metodoResp = 'CREDITO'; cartaoResp = cartoes[0]?.nome || 'CREDITO'; }
+            }
             else if (/débito|debito/i.test(txtLower)) metodoResp = 'DEBITO';
             else if (/pix/i.test(txtLower)) metodoResp = 'PIX';
             else if (/dinheiro/i.test(txtLower)) metodoResp = 'DINHEIRO';
@@ -1370,14 +1426,30 @@ export default function App() {
             setProcessando(false);
             return;
           }
+
+          // Resposta sem número que não deu para entender: pergunta de novo
+          if (!/\d/.test(txtLower)) {
+            setHistoricoChat(prev => [...prev, {
+              autor: 'bot',
+              texto: `🤔 Não entendi a forma de pagamento. Responda com *Pix*, *Débito*, *Dinheiro* ou o nome do cartão (*${cartoes.map(c => c.nome).join(', ')}*).`
+            }]);
+            setProcessando(false);
+            return;
+          }
         } else if (pendenteSimulador.etapa === 'BANCO') {
-          const bEnc = bancos.find(b => {
-            const nBanco = b.nome.toLowerCase();
-            return txtLower.includes(nBanco) || nBanco.includes(txtLower);
-          }) || bancos[0];
+          // Reconhece o banco por parte do nome ("c6"); com um banco só, é ele; com vários e sem acertar, pergunta de novo
+          const bEnc = acharPorNome(txtLower, bancos, true).item || (bancos.length === 1 ? bancos[0] : null);
           if (bEnc) {
             atualizados = atualizados.map(it => ({ ...it, banco_nome: bEnc.nome }));
             await verificarPendenciasSimulador(atualizados, pendenteSimulador.textoOriginal);
+            setProcessando(false);
+            return;
+          }
+          if (bancos.length > 1 && !/\d/.test(txtLower)) {
+            setHistoricoChat(prev => [...prev, {
+              autor: 'bot',
+              texto: `🤔 Não reconheci o banco. Responda com: *${bancos.map(b => b.nome).join(', ')}*.`
+            }]);
             setProcessando(false);
             return;
           }

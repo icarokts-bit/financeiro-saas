@@ -43,7 +43,7 @@ const ORIGENS_PERMITIDAS = (process.env.ALLOWED_ORIGINS || 'https://financeiro-s
   .filter(Boolean);
 
 // Identifica qual versão do servidor está no ar (aparece no log de inicialização e em GET /)
-const BUILD_ID = '2026-11-25-limites-v6';
+const BUILD_ID = '2026-11-25-banco-v7';
 
 // Registro de cada chamada (método, rota, status e origem): sem isso, uma chamada recusada
 // por CORS, login ou assinatura não deixava nenhum rastro nos logs do Railway
@@ -255,21 +255,23 @@ const agendarReconexao = (userId, esperaMs, forcarVersaoNova = false) => {
 
 const semAcento = (str) => str ? str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase() : '';
 
-// Palavras do nome de um cartão (sem acento, sem termos genéricos)
-const PALAVRAS_GENERICAS_CARTAO = new Set(['cartao', 'credito', 'banco', 'de', 'do', 'da']);
+// Palavras genéricas, que não identificam um cartão nem um banco ("conta", "digital", "pix"...)
+const PALAVRAS_GENERICAS_CARTAO = new Set([
+  'cartao', 'credito', 'debito', 'pix', 'banco', 'bank', 'conta', 'corrente',
+  'digital', 'poupanca', 'carteira', 'de', 'do', 'da'
+]);
 const tokensDe = (str) =>
   semAcento(str).split(/[^a-z0-9]+/).filter(t => t.length >= 2 && !PALAVRAS_GENERICAS_CARTAO.has(t));
 
-// Acha o cartão citado no texto: pelo nome completo ("infiniti rico") ou por partes dele ("infiniti", "c6", "black").
-// Partes só valem quando permitirParcial = true (ex.: a pessoa escreveu "cartão"/"crédito"), para "pix c6" não virar cartão.
-// Retorna { cartao } quando achou um só, { ambiguo: true } quando mais de um cartão serve, ou {} quando nenhum.
-function acharCartaoNoTexto(textoLimpo, cartoes, permitirParcial = true) {
+// Acha na lista (cartões ou bancos) o item citado no texto: pelo nome completo ou, quando permitirParcial,
+// por partes do nome ("infiniti", "c6"). Retorna { item }, { ambiguo: true } (mais de um serve) ou {}.
+function acharPorNome(textoLimpo, lista, permitirParcial = true) {
   const texto = ` ${semAcento(textoLimpo).replace(/[^a-z0-9]+/g, ' ')} `;
   let melhor = null;
   let melhorPontos = 0;
   let empate = false;
 
-  for (const c of cartoes) {
+  for (const c of lista) {
     const nomeNorm = semAcento(c.nome).replace(/[^a-z0-9]+/g, ' ').trim();
     let pontos = 0;
     if (nomeNorm && texto.includes(` ${nomeNorm} `)) {
@@ -284,7 +286,15 @@ function acharCartaoNoTexto(textoLimpo, cartoes, permitirParcial = true) {
   }
 
   if (empate) return { ambiguo: true };
-  return melhor ? { cartao: melhor } : {};
+  return melhor ? { item: melhor } : {};
+}
+
+// Versão para cartões (mantém o formato { cartao }).
+// Partes do nome só valem quando permitirParcial = true (a pessoa escreveu "cartão"/"crédito"), para "pix c6" não virar cartão.
+function acharCartaoNoTexto(textoLimpo, cartoes, permitirParcial = true) {
+  const r = acharPorNome(textoLimpo, cartoes, permitirParcial);
+  if (r.ambiguo) return { ambiguo: true };
+  return r.item ? { cartao: r.item } : {};
 }
 
 const formatarDataBR = (isoDate) => {
@@ -1408,12 +1418,12 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
           const citouOutroMetodo = /\b(pix|debito|dinheiro)\b/.test(txtLimpo);
           const achadoCartaoResp = acharCartaoNoTexto(txtLimpo, cartoes, !citouOutroMetodo || /cartao|credito/.test(txtLimpo));
           if (achadoCartaoResp.cartao) { metodoResp = 'CREDITO'; cartaoResp = achadoCartaoResp.cartao.nome; }
-          for (const b of bancos) {
-            const nBanco = semAcento(b.nome).toLowerCase();
-            if (txtLimpo.includes(nBanco) || nBanco.includes(txtLimpo)) {
-              bancoResp = b.nome;
-              if (!metodoResp) metodoResp = /debito/i.test(txtLimpo) ? 'DEBITO' : 'PIX';
-              break;
+          if (metodoResp !== 'CREDITO') {
+            let achadoBancoResp = acharPorNome(txtLimpo, bancos, false);
+            if (!achadoBancoResp.item) achadoBancoResp = acharPorNome(txtLimpo, bancos, true);
+            if (achadoBancoResp.item) {
+              bancoResp = achadoBancoResp.item.nome;
+              if (!metodoResp) metodoResp = /\bdebito\b/.test(txtLimpo) ? 'DEBITO' : 'PIX';
             }
           }
           if (!metodoResp) {
@@ -1455,14 +1465,19 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
             return;
           }
         } else if (pendente.etapa === 'BANCO') {
-          const bEnc = bancos.find(b => {
-            const nBanco = semAcento(b.nome).toLowerCase();
-            return txtLimpo.includes(nBanco) || nBanco.includes(txtLimpo);
-          }) || bancos[0];
+          // Reconhece o banco por parte do nome ("c6"); com um banco só, é ele; com vários e sem acertar, pergunta de novo
+          const bEnc = acharPorNome(txtLimpo, bancos, true).item || (bancos.length === 1 ? bancos[0] : null);
           
           if (bEnc) {
             itensAtualizados = itensAtualizados.map(it => ({ ...it, banco_nome: bEnc.nome }));
             await processarFilaDePendencias(userId, itensAtualizados, cartoes, bancos, orcamentos, anoMesAtual, `${pendente.textoOriginal} (${textoUsuario})`, sock, remoteJid);
+            return;
+          }
+
+          if (bancos.length > 1 && !/\d/.test(txtLimpo)) {
+            await enviarMensagemSegura(sock, remoteJid, {
+              text: `🤔 Não reconheci o banco. Responda com: *${bancos.map(b => b.nome).join(', ')}*.`
+            });
             return;
           }
         } else if (pendente.etapa === 'CATEGORIA') {
@@ -1652,9 +1667,12 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       if (achadoCartao.cartao) { metodo = 'CREDITO'; cartaoNome = achadoCartao.cartao.nome; }
 
       if (metodo !== 'CREDITO') {
-        for (const b of bancos) {
-          const nBanco = semAcento(b.nome).toLowerCase();
-          if (pLimpo.includes(nBanco) || nBanco.includes(pLimpo)) { bancoNome = b.nome; if (!metodo) metodo = /debito/i.test(pLimpo) ? 'DEBITO' : 'PIX'; break; }
+        // Banco pelo nome completo; ou por parte do nome quando a pessoa disse pix/débito ("pix c6" -> C6 Bank)
+        let achadoBanco = acharPorNome(pLimpo, bancos, false);
+        if (!achadoBanco.item && /\b(pix|debito)\b/.test(pLimpo)) achadoBanco = acharPorNome(pLimpo, bancos, true);
+        if (achadoBanco.item) {
+          bancoNome = achadoBanco.item.nome;
+          if (!metodo) metodo = /\bdebito\b/.test(pLimpo) ? 'DEBITO' : 'PIX';
         }
       }
 
@@ -1684,6 +1702,17 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
           .join(' ')
           .trim();
         if (semPalavras) descricao = semPalavras.charAt(0).toUpperCase() + semPalavras.slice(1);
+      }
+
+      if (bancoNome && metodo !== 'CREDITO') {
+        // Tira o nome do banco da descrição ("Festinha c6" -> "Festinha")
+        const palavrasBanco = new Set(tokensDe(bancoNome));
+        const semBanco = descricao
+          .split(/\s+/)
+          .filter(w => !palavrasBanco.has(semAcento(w).replace(/[^a-z0-9]/g, '')))
+          .join(' ')
+          .trim();
+        if (semBanco) descricao = semBanco.charAt(0).toUpperCase() + semBanco.slice(1);
       }
 
       const regraSalva = await consultarRegraAprendida(userId, descricao);
