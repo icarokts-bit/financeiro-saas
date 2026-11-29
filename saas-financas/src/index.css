@@ -1,3 +1,7 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
 :root {
   /* Altera a fonte padrão do sistema para 'Inter' */
   --sans: 'Inter', system-ui, -apple-system, sans-serif;
