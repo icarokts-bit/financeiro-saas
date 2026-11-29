@@ -19,10 +19,10 @@ const paginaSemConexao = () =>
   new Response(
     '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>FinZap - sem conexão</title></head>' +
-    '<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090d16;color:#e2e8f0;font-family:sans-serif;text-align:center;padding:24px">' +
-    '<div><h1 style="color:#34d399;font-size:20px">Sem conexão com a internet</h1>' +
-    '<p style="color:#94a3b8;font-size:14px">Verifique sua conexão e toque em tentar de novo.</p>' +
-    '<button onclick="location.reload()" style="margin-top:12px;background:#10b981;color:#020617;border:0;border-radius:12px;padding:12px 20px;font-weight:600">Tentar de novo</button></div>' +
+    '<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f8fb;color:#0f172a;font-family:sans-serif;text-align:center;padding:24px">' +
+    '<div><h1 style="color:#059669;font-size:20px">Sem conexão com a internet</h1>' +
+    '<p style="color:#5b6b80;font-size:14px">Verifique sua conexão e toque em tentar de novo.</p>' +
+    '<button onclick="location.reload()" style="margin-top:12px;background:#10b981;color:#ffffff;border:0;border-radius:12px;padding:12px 20px;font-weight:600">Tentar de novo</button></div>' +
     '</body></html>',
     { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
   );

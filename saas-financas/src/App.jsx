@@ -2703,7 +2703,7 @@ export default function App() {
                               <Cell key={`cell-${index}`} fill={CORES_GRAFICO[index % CORES_GRAFICO.length]} />
                             ))}
                           </Pie>
-                          <Tooltip contentStyle={{ backgroundColor: '#090d16', borderColor: '#1e293b', borderRadius: '12px', fontSize: '12px', color: '#f8fafc' }} />
+                          <Tooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '12px', fontSize: '12px', color: '#0f172a', boxShadow: '0 8px 24px -6px rgb(15 23 42 / 0.10)' }} />
                         </PieChart>
                       </ResponsiveContainer>
                     </div>
@@ -2718,9 +2718,9 @@ export default function App() {
                   <div className="w-full h-48">
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={dadosCartoesGrafico}>
-                        <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
-                        <YAxis stroke="#64748b" fontSize={12} />
-                        <Tooltip contentStyle={{ backgroundColor: '#090d16', borderColor: '#1e293b', borderRadius: '12px', fontSize: '12px', color: '#f8fafc' }} />
+                        <XAxis dataKey="name" stroke="#94a3b8" fontSize={12} />
+                        <YAxis stroke="#94a3b8" fontSize={12} />
+                        <Tooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '12px', fontSize: '12px', color: '#0f172a', boxShadow: '0 8px 24px -6px rgb(15 23 42 / 0.10)' }} />
                         <Bar dataKey="gasto" fill="#34d399" radius={[6, 6, 0, 0]} />
                       </BarChart>
                     </ResponsiveContainer>

@@ -2,26 +2,18 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Tema claro (as cores das classes do Tailwind estão em tailwind.config.js) */
 :root {
-  /* Altera a fonte padrão do sistema para 'Inter' */
   --sans: 'Inter', system-ui, -apple-system, sans-serif;
   --heading: 'Inter', system-ui, -apple-system, sans-serif;
-  
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #ffffff;
-  --border: #e5e4e7;
-  --accent: #10b981;
-}
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #090d16;
-    --border: #1e293b;
-    --accent: #34d399;
-  }
+  --text: #5b6b80;
+  --text-h: #0f172a;
+  --bg: #f6f8fb;
+  --border: #e6eaf0;
+  --accent: #059669;
+
+  color-scheme: light;
 }
 
 body {
@@ -29,4 +21,5 @@ body {
   font-family: var(--sans);
   background-color: var(--bg);
   color: var(--text);
+  -webkit-font-smoothing: antialiased;
 }
