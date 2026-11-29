@@ -1103,6 +1103,171 @@ async function verificarAlertasVencimento({ teste = false, apenasUserId = null }
 setInterval(() => verificarAlertasVencimento(), 30 * 60 * 1000);
 
 // ============================================================================
+// 3b. RESUMO SEMANAL NO WHATSAPP (domingo à noite, ou quando a pessoa pede "resumo da semana")
+// ============================================================================
+const RESUMO_DIA_SEMANA = 0; // domingo
+const RESUMO_HORA = 19;      // a partir das 19h (Brasília)
+
+const somarDiasIso = (dataIso, dias) => {
+  const [a, m, d] = dataIso.split('-').map(Number);
+  return new Date(Date.UTC(a, m - 1, d + dias)).toISOString().slice(0, 10);
+};
+const isoDeTimestamp = (ts) => {
+  const dt = ts?.toDate ? ts.toDate() : null;
+  return dt ? new Date(dt.getTime() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10) : null;
+};
+
+// Data em que o gasto aconteceu: no crédito é a data da COMPRA (o vencimento é o da fatura);
+// nos demais, a data do lançamento/pagamento
+const dataDoGasto = (t) => {
+  if (t.metodo === 'CREDITO') return t.data_compra || isoDeTimestamp(t.criadoEm);
+  return t.data_pagamento || t.data_vencimento || isoDeTimestamp(t.criadoEm);
+};
+
+// Entra no "quanto gastei": despesa efetivada, sem transferência, pagamento de fatura (não é gasto novo)
+// nem abatimento de fatura. Compra parcelada no crédito conta o valor TOTAL na semana da compra (parcela 1).
+const valorGastoNaSemana = (t) => {
+  if (t.tipo !== 'DESPESA' || t.pago === false) return 0;
+  if (t.metodo === 'TRANSFERENCIA' || t.metodo === 'PAGAMENTO_FATURA') return 0;
+  if (t.metodo === 'CREDITO' && Number(t.valor) < 0) return 0;
+  const parcelas = Number(t.parcelas_total || 1);
+  if (parcelas > 1) {
+    if (t.metodo !== 'CREDITO') return Number(t.valor || 0); // boleto/pix parcelado: cada parcela paga é um gasto
+    return Number(t.parcela_atual || 1) === 1 ? Number(t.valor || 0) * parcelas : 0;
+  }
+  return Number(t.valor || 0);
+};
+
+// Monta o texto do resumo da semana que termina em hojeIso (últimos 7 dias, hoje incluído).
+// Retorna null quando não houve nenhum movimento na semana.
+function montarResumoSemanal({ hojeIso, transacoes, orcamentos = {} }) {
+  const brl = (v) => `R$ ${Number(v || 0).toFixed(2)}`;
+  const inicio = somarDiasIso(hojeIso, -6);
+  const inicioAnterior = somarDiasIso(hojeIso, -13);
+  const fimAnterior = somarDiasIso(hojeIso, -7);
+  const naFaixa = (d, de, ate) => !!d && d >= de && d <= ate;
+
+  let gastoSemana = 0, gastoAnterior = 0, entradas = 0, qtd = 0;
+  const porCategoria = {};
+  for (const t of transacoes) {
+    const d = dataDoGasto(t);
+    const v = valorGastoNaSemana(t);
+    if (v > 0 && naFaixa(d, inicio, hojeIso)) {
+      gastoSemana += v;
+      qtd += 1;
+      const cat = t.categoria || 'Outros';
+      porCategoria[cat] = (porCategoria[cat] || 0) + v;
+    } else if (v > 0 && naFaixa(d, inicioAnterior, fimAnterior)) {
+      gastoAnterior += v;
+    }
+    if (t.tipo === 'RECEITA' && t.pago !== false && t.metodo !== 'TRANSFERENCIA' && naFaixa(t.data_pagamento || t.data_vencimento, inicio, hojeIso)) {
+      entradas += Number(t.valor || 0);
+    }
+  }
+  if (qtd === 0 && entradas === 0) return null;
+
+  const [, mi, di] = inicio.split('-');
+  const [, mf, df] = hojeIso.split('-');
+  const linhas = [`📊 *Resumo da semana (${di}/${mi} a ${df}/${mf})*`, ''];
+
+  let comparacao = '';
+  if (gastoAnterior > 0) {
+    const pct = Math.round(((gastoSemana - gastoAnterior) / gastoAnterior) * 100);
+    comparacao = pct === 0 ? ' (igual à semana passada)' : ` (${pct > 0 ? '▲' : '▼'} ${Math.abs(pct)}% vs. semana passada)`;
+  }
+  linhas.push(`💸 Gastos: *${brl(gastoSemana)}* em ${qtd} lançamento(s)${comparacao}`);
+  if (entradas > 0) linhas.push(`💰 Entradas: *${brl(entradas)}*`);
+
+  const top = Object.entries(porCategoria).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  if (top.length > 0) {
+    linhas.push('', '🏷️ *Onde mais gastou*');
+    top.forEach(([cat, v], i) => linhas.push(`${i + 1}. ${cat} — ${brl(v)}`));
+  }
+
+  // Orçamento do mês (mesma conta do painel do site: competência do mês, sem transferências/pagamento de fatura)
+  const anoMes = hojeIso.slice(0, 7);
+  const limites = Object.entries(orcamentos).filter(([, lim]) => Number(lim) > 0);
+  if (limites.length > 0) {
+    const gastoMesCat = {};
+    for (const t of transacoes) {
+      if (t.anoMes !== anoMes || t.tipo !== 'DESPESA' || t.pago === false) continue;
+      if (t.metodo === 'TRANSFERENCIA' || t.metodo === 'PAGAMENTO_FATURA') continue;
+      if (t.metodo === 'CREDITO' && Number(t.valor) < 0) continue;
+      gastoMesCat[t.categoria] = (gastoMesCat[t.categoria] || 0) + Number(t.valor || 0);
+    }
+    const situacao = limites
+      .map(([cat, lim]) => ({ cat, lim: Number(lim), gasto: gastoMesCat[cat] || 0 }))
+      .map(o => ({ ...o, pct: Math.round((o.gasto / o.lim) * 100) }))
+      .sort((a, b) => b.pct - a.pct);
+    linhas.push('', '🎯 *Orçamento do mês*');
+    for (const o of situacao) {
+      const icone = o.pct >= 100 ? '🚨' : o.pct >= 80 ? '⚠️' : '✅';
+      linhas.push(`${icone} ${o.cat}: ${o.pct}% (${brl(o.gasto)} de ${brl(o.lim)})`);
+    }
+  }
+
+  // Próximos 7 dias: contas agendadas em aberto
+  const fim7 = somarDiasIso(hojeIso, 7);
+  const proximas = transacoes.filter(t => t.pago === false && t.tipo === 'DESPESA' && naFaixa(t.data_vencimento, somarDiasIso(hojeIso, 1), fim7));
+  if (proximas.length > 0) {
+    const total = proximas.reduce((a, t) => a + Number(t.valor || 0), 0);
+    linhas.push('', `📅 Próximos 7 dias: ${proximas.length} conta(s) a pagar, somando *${brl(total)}*`);
+  }
+
+  linhas.push('', '_Envie "resumo da semana" quando quiser ver de novo._');
+  return linhas.join('\n');
+}
+
+// Busca os lançamentos que podem cair no resumo: mês anterior até 2 meses à frente
+// (compras no crédito ficam no mês da fatura, que pode ser 1 ou 2 meses depois da compra)
+async function buscarTransacoesParaResumo(userId, hojeIso) {
+  const [a, m] = hojeIso.split('-').map(Number);
+  const meses = [-1, 0, 1, 2].map(k => new Date(Date.UTC(a, m - 1 + k, 1)).toISOString().slice(0, 7));
+  return buscarTransacoesDosMeses(userId, meses);
+}
+
+async function enviarResumoSemanal(userId, sock, remoteJid, { avisarSeVazio = false } = {}) {
+  const hojeIso = hojeBR();
+  const userSnap = await db.collection('users').doc(userId).get();
+  const transacoes = await buscarTransacoesParaResumo(userId, hojeIso);
+  const texto = montarResumoSemanal({ hojeIso, transacoes, orcamentos: userSnap.data()?.orcamentos || {} });
+  if (texto) {
+    await enviarMensagemSegura(sock, remoteJid, { text: texto });
+  } else if (avisarSeVazio) {
+    await enviarMensagemSegura(sock, remoteJid, { text: '📊 Nenhum gasto ou entrada lançado nos últimos 7 dias.' });
+  }
+  return !!texto;
+}
+
+// Rotina automática: domingo a partir das 19h, uma vez por semana para cada usuário conectado e com acesso
+async function verificarResumoSemanal() {
+  try {
+    const brTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    if (brTime.getUTCDay() !== RESUMO_DIA_SEMANA || brTime.getUTCHours() < RESUMO_HORA) return;
+    const hojeIso = brTime.toISOString().slice(0, 10);
+
+    const snap = await db.collection('users').where('whatsapp_status', '==', 'CONNECTED').get();
+    for (const userDoc of snap.docs) {
+      try {
+        const dados = userDoc.data();
+        if (!temAcessoAtivo(dados) || dados.ultimo_resumo_semanal === hojeIso) continue;
+        const sock = sessions.get(userDoc.id);
+        const remoteJid = userJids.get(userDoc.id) || dados.whatsapp_jid;
+        if (!sock || !remoteJid) continue;
+        await enviarResumoSemanal(userDoc.id, sock, remoteJid);
+        await userDoc.ref.set({ ultimo_resumo_semanal: hojeIso }, { merge: true });
+      } catch (e) {
+        console.error(`Erro ao enviar resumo semanal para ${userDoc.id}:`, e);
+      }
+    }
+  } catch (e) {
+    console.error('Erro na rotina do resumo semanal:', e);
+  }
+}
+
+setInterval(() => verificarResumoSemanal(), 30 * 60 * 1000);
+
+// ============================================================================
 // 4. EXTRAÇÃO INTELIGENTE DE DADOS
 // ============================================================================
 function extrairDataVencimento(texto) {
@@ -1830,6 +1995,12 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       const abertas = transacoesFiltradas.filter(t => t.anoMes === anoMesAtual && t.pago === false);
       const linhas = abertas.map(t => `• *${t.descricao}*: R$ ${Number(t.valor).toFixed(2)} (Vence: ${formatarDataBR(t.data_vencimento)})`).join('\n');
       await enviarMensagemSegura(sock, remoteJid, { text: `📅 *Contas em Aberto*\n\n${linhas || 'Nenhuma conta em aberto.'}` });
+      return;
+    }
+
+    // Resumo da semana sob demanda (o automático sai domingo à noite)
+    if (/\b(resumo (da |de )?semana|resumo semanal|semana)\b/i.test(txtLimpo) && !/\d/.test(txtLimpo)) {
+      await enviarResumoSemanal(userId, sock, remoteJid, { avisarSeVazio: true });
       return;
     }
 
