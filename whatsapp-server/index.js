@@ -372,6 +372,7 @@ const calcularDataFaturaCartao = (dataCompraIso, diaFechamento, diaVencimento, p
 
 async function enviarMensagemSegura(sock, remoteJid, conteudo) {
   const msgEnviada = await sock.sendMessage(remoteJid, conteudo);
+  console.log(`📤 Resposta enviada (conversa=@${String(remoteJid).split('@')[1] || '?'})`);
   if (msgEnviada?.key?.id && msgEnviada?.message) {
     sentMessagesCache.set(msgEnviada.key.id, msgEnviada.message);
     if (sentMessagesCache.size > 500) {
@@ -845,13 +846,24 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     });
 
     const tratarMensagemRecebida = async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      const msg = messages[0];
-      if (!msg.message) return;
+      for (const msg of messages || []) {
+        await tratarUmaMensagem(msg, type);
+      }
+    };
 
-      const remoteJid = msg.key.remoteJid || '';
+    // Diagnóstico: cada mensagem recebida aparece no log com o motivo, se for ignorada
+    // (nunca grava o texto da mensagem, só o tamanho)
+    const tratarUmaMensagem = async (msg, type) => {
+      const remoteJid = msg?.key?.remoteJid || '';
+      const tipoConversa = remoteJid.split('@')[1] || '?';
+      const ignorar = (motivo) => console.log(`📩 ${userId}: mensagem ignorada (${motivo}) [type=${type}, conversa=@${tipoConversa}, fromMe=${!!msg?.key?.fromMe}]`);
 
-      if (remoteJid.endsWith('@g.us') || remoteJid.includes('broadcast') || remoteJid.includes('newsletter')) return;
+      if (remoteJid.endsWith('@g.us') || remoteJid.includes('broadcast') || remoteJid.includes('newsletter')) return; // grupos/status: sem log
+      if (type !== 'notify') return ignorar('não é mensagem nova');
+      if (!msg.message) {
+        // Sem conteúdo = o WhatsApp não conseguiu descriptografar para este aparelho conectado
+        return ignorar(`sem conteúdo${msg.messageStubType ? `, stub ${msg.messageStubType}` : ''}${msg.messageStubParameters?.length ? `: ${msg.messageStubParameters.join(' ')}` : ''}`);
+      }
 
       const texto = (
         msg.message.conversation ||
@@ -861,7 +873,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         ''
       ).trim();
 
-      if (!texto) return;
+      if (!texto) return ignorar(`sem texto (${Object.keys(msg.message).join(',').slice(0, 80)})`);
 
       if (
         texto.startsWith('✅') || 
@@ -882,7 +894,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         texto.startsWith('🟢') ||
         texto.startsWith('🧠') ||
         texto.startsWith('🤔')
-      ) return;
+      ) return; // resposta do próprio robô: sem log, para não poluir
 
       const meuNumero = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
       const meuLid = (sock.user?.lid || state.creds?.me?.lid || '').split(':')[0].split('@')[0];
@@ -891,8 +903,14 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       const isChatComOutraPessoa = remoteJid.endsWith('@s.whatsapp.net') && meuNumero && destinoNumero !== meuNumero;
       const isOutroLid = remoteJid.endsWith('@lid') && meuLid && destinoNumero !== meuLid;
 
-      if (isChatComOutraPessoa || isOutroLid) return;
+      if (isChatComOutraPessoa || isOutroLid) {
+        // Conversa com outra pessoa: o robô só responde na conversa "Você mesmo".
+        // Só registra quando foi VOCÊ que mandou (ajuda a ver se a conversa "Você mesmo" está sendo reconhecida).
+        if (msg.key.fromMe) ignorar(`não é a conversa "Você mesmo" (meuNumero=${meuNumero ? 'ok' : 'vazio'}, meuLid=${meuLid ? 'ok' : 'vazio'})`);
+        return;
+      }
 
+      console.log(`📩 ${userId}: mensagem recebida na conversa com você mesmo (${texto.length} caracteres, conversa=@${tipoConversa}) — processando`);
       userJids.set(userId, remoteJid);
 
       // Muitas mensagens em um minuto: ignora o excesso e avisa uma única vez
@@ -908,6 +926,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       }
 
       if (!(await verificarAcessoAtivo(userId))) {
+        ignorar('teste/assinatura vencidos');
         await sock.sendMessage(remoteJid, {
           text: '⏳ Seu período de teste terminou. Assine o FinZap Pro no site para continuar lançando pelo WhatsApp.'
         });
