@@ -20,7 +20,7 @@ import {
 } from 'firebase/auth';
 import {
   collection, doc, setDoc, addDoc, updateDoc,
-  deleteDoc, onSnapshot, query, where, orderBy, getDocs,
+  deleteDoc, onSnapshot, query, where, getDocs,
   writeBatch, serverTimestamp, runTransaction
 } from 'firebase/firestore';
 import { db, auth } from './firebaseConfig';
@@ -125,6 +125,10 @@ const tentarSalvar = async (acao) => {
   }
 };
 
+// Lançamento negativo no crédito criado pelo pagamento PARCIAL de fatura: abate o valor da fatura,
+// mas não é uma despesa (não pode diminuir o total de despesas nem o gráfico de categorias)
+const ehAbatimentoFatura = (t) => t.metodo === 'CREDITO' && Number(t.valor) < 0;
+
 // O servidor grava status_assinatura e acesso_ate; o site só interpreta
 const calcularStatusAssinatura = (data) => {
   const ate = data?.acesso_ate?.toDate ? data.acesso_ate.toDate() : null;
@@ -156,7 +160,9 @@ const calcularDataFaturaCartao = (dataCompraIso, diaFechamento, diaVencimento, n
 
   mesFatura += (numParcela - 1);
 
-  const dataVencObj = new Date(anoFatura, mesFatura, Number(diaVencimento));
+  // Vence dia 29/30/31 em mês mais curto: usa o último dia do mês (o new Date puro escorregaria para o mês seguinte)
+  const ultimoDiaDoMes = new Date(anoFatura, mesFatura + 1, 0).getDate();
+  const dataVencObj = new Date(anoFatura, mesFatura, Math.min(Number(diaVencimento), ultimoDiaDoMes));
   const anoFinal = dataVencObj.getFullYear();
   const mesFinal = String(dataVencObj.getMonth() + 1).padStart(2, '0');
   const diaFinal = String(dataVencObj.getDate()).padStart(2, '0');
@@ -299,6 +305,36 @@ export default function App() {
 
   const isMaster = user?.email?.toLowerCase() === MASTER_EMAIL.toLowerCase();
 
+  // Primeiro acesso: o servidor cria o teste grátis. Se falhar (servidor fora do ar, limite de
+  // tentativas...), mostra o motivo e um botão para tentar de novo, em vez de travar em "Verificando licença..."
+  const [erroIniciarConta, setErroIniciarConta] = useState('');
+  const [iniciandoConta, setIniciandoConta] = useState(false);
+  const iniciarConta = async () => {
+    setIniciandoConta(true);
+    setErroIniciarConta('');
+    try {
+      const res = await chamarApi('/conta/iniciar');
+      if (!res.ok) {
+        let motivo = `O servidor respondeu com erro (código ${res.status}).`;
+        try {
+          const corpo = await res.json();
+          if (corpo?.error) motivo = corpo.error;
+        } catch (e) { /* resposta sem JSON */ }
+        throw new Error(motivo);
+      }
+      // Deu certo: o documento da conta muda e o listener atualiza a tela sozinho
+    } catch (e) {
+      console.error('Erro ao iniciar a conta:', e);
+      setErroIniciarConta(
+        e instanceof TypeError
+          ? 'Não foi possível falar com o servidor. Verifique sua internet e tente de novo.'
+          : e.message
+      );
+    } finally {
+      setIniciandoConta(false);
+    }
+  };
+
 // ============================================================================
 // ==================== FIM PARTE 1 DE 4 ======================================
 // ============================================================================
@@ -318,19 +354,25 @@ export default function App() {
     if (!user) return;
 
     const userDocRef = doc(db, 'users', user.uid);
+    setErroIniciarConta('');
     const unsubUser = onSnapshot(userDocRef, async (docSnap) => {
       const data = docSnap.exists() ? docSnap.data() : null;
+
+      if (data) {
+        setBancos(comId(data.bancos));
+        setCartoes(comId(data.cartoes));
+        setContasFixas(comId(data.contas_fixas));
+        setPerfilCarregado(true);
+      }
 
       if (!data || !data.acesso_ate) {
         // Conta nova (ou antiga, sem período definido): o servidor define o teste grátis de 14 dias
         setStatusAssinatura('VERIFICANDO');
-        try {
-          await chamarApi('/conta/iniciar');
-        } catch (e) {
-          console.error('Erro ao iniciar a conta:', e);
-        }
+        await iniciarConta();
         return;
       }
+
+      setErroIniciarConta('');
 
       setStatusAssinatura(calcularStatusAssinatura(data));
       setAcessoAteMs(data.acesso_ate.toDate().getTime());
@@ -339,9 +381,9 @@ export default function App() {
       setWhatsappQrCode(data.whatsapp_qrcode || data.whatsapp_qr || '');
       setWhatsappErro(data.whatsapp_erro || '');
       setWhatsappQrEm(data.whatsapp_qr_em || null);
-      if (data.categorias && Array.isArray(data.categorias)) setCategorias(data.categorias);
-      if (data.subcategorias) setSubcategorias(data.subcategorias);
-      if (data.orcamentos) setOrcamentos(data.orcamentos);
+      if (Array.isArray(data.categorias) && data.categorias.length > 0) setCategorias(data.categorias);
+      if (data.subcategorias && typeof data.subcategorias === 'object') setSubcategorias(data.subcategorias);
+      if (data.orcamentos && typeof data.orcamentos === 'object') setOrcamentos(data.orcamentos);
 
       // Contas novas ainda não têm categorias: grava as padrão (campos liberados pelas regras)
       if (!Array.isArray(data.categorias)) {
@@ -352,16 +394,24 @@ export default function App() {
       }
     });
 
-    const qTrans = query(collection(db, 'users', user.uid, 'transacoes'), orderBy('criadoEm', 'desc'));
-    const unsubTrans = onSnapshot(qTrans, (snapshot) => {
-      setTransacoes(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
-
-    return () => {
-      unsubUser();
-      unsubTrans();
-    };
+    return () => unsubUser();
   }, [user]);
+
+  // Transações: as regras do Firestore só liberam a leitura com teste/assinatura ativos.
+  // O listener é (re)ligado quando o acesso fica ativo: assim, depois do pagamento,
+  // os dados voltam sem precisar recarregar a página.
+  const acessoLiberado = statusAssinatura === 'TESTE' || statusAssinatura === 'ATIVO';
+  useEffect(() => {
+    if (!user || !acessoLiberado) return;
+    // Sem orderBy: com ele, lançamentos sem o campo criadoEm sumiam da lista
+    const qTrans = collection(db, 'users', user.uid, 'transacoes');
+    const unsubTrans = onSnapshot(
+      qTrans,
+      (snapshot) => setTransacoes(snapshot.docs.map(d => ({ id: d.id, ...d.data() }))),
+      (erro) => console.warn('Leitura das transações interrompida:', erro.code || erro.message)
+    );
+    return () => unsubTrans();
+  }, [user, acessoLiberado]);
 
   // Painel master: a lista de clientes vem do servidor (só o e-mail master consegue)
   const carregarClientesAdmin = async () => {
@@ -609,7 +659,7 @@ export default function App() {
       subcategoria: 'Transferência',
       pago: true,
       data_vencimento: hojeIso,
-      anoMes: filtroMesAno,
+      anoMes: hojeIso.slice(0, 7), // mês de hoje (data real da transferência), não o mês aberto na tela
       criadoEm: serverTimestamp()
     });
 
@@ -623,7 +673,7 @@ export default function App() {
       subcategoria: 'Transferência',
       pago: true,
       data_vencimento: hojeIso,
-      anoMes: filtroMesAno,
+      anoMes: hojeIso.slice(0, 7),
       criadoEm: serverTimestamp()
     });
 
@@ -929,6 +979,16 @@ export default function App() {
     setModalPagarFatura(null);
   };
 
+  // Parcelas do mesmo grupo a partir da parcela indicada. O filtro da parcela é feito aqui no site:
+  // a consulta com grupo_id == e parcela_atual >= exigia um índice composto no Firestore e falhava sem ele.
+  const buscarParcelasAPartirDe = async (grupoId, parcelaAtual) => {
+    const snap = await getDocs(query(
+      collection(db, 'users', user.uid, 'transacoes'),
+      where('grupo_id', '==', grupoId)
+    ));
+    return snap.docs.filter(d => Number(d.data().parcela_atual || 0) >= Number(parcelaAtual || 0));
+  };
+
   const iniciarEdicaoTransacao = (t) => {
     let dataCompra = t.data_compra;
     if (!dataCompra && t.metodo === 'CREDITO') {
@@ -948,15 +1008,10 @@ export default function App() {
 
     const baseDescricao = transacaoEditando.descricao.replace(/\s\(\d+\/\d+\)$/, ''); 
 
+    const salvou = await tentarSalvar(async () => {
     if (aplicarFuturasEdicao && transacaoEditando.grupo_id) {
       const batch = writeBatch(db);
-      const q = query(
-        collection(db, 'users', user.uid, 'transacoes'),
-        where('grupo_id', '==', transacaoEditando.grupo_id),
-        where('parcela_atual', '>=', transacaoEditando.parcela_atual)
-      );
-      
-      const snaps = await getDocs(q);
+      const snaps = await buscarParcelasAPartirDe(transacaoEditando.grupo_id, transacaoEditando.parcela_atual);
       snaps.forEach(documento => {
         const docData = documento.data();
         batch.update(documento.ref, {
@@ -1009,7 +1064,8 @@ export default function App() {
         cartao_nome: transacaoEditando.metodo === 'CREDITO' ? transacaoEditando.cartao_nome : null
       });
     }
-    setTransacaoEditando(null);
+    });
+    if (salvou) setTransacaoEditando(null);
   };
 
   const iniciarExclusaoTransacao = (t) => {
@@ -1027,22 +1083,19 @@ export default function App() {
     e.preventDefault();
     if (!transacaoExcluindo || !user) return;
     
-    if (aplicarFuturasExclusao && transacaoExcluindo.grupo_id) {
-      const batch = writeBatch(db);
-      const q = query(
-        collection(db, 'users', user.uid, 'transacoes'),
-        where('grupo_id', '==', transacaoExcluindo.grupo_id),
-        where('parcela_atual', '>=', transacaoExcluindo.parcela_atual)
-      );
-      const snaps = await getDocs(q);
-      snaps.forEach(documento => {
-        batch.delete(documento.ref);
-      });
-      await batch.commit();
-    } else {
-      await deleteDoc(doc(db, 'users', user.uid, 'transacoes', transacaoExcluindo.id));
-    }
-    setTransacaoExcluindo(null);
+    const salvou = await tentarSalvar(async () => {
+      if (aplicarFuturasExclusao && transacaoExcluindo.grupo_id) {
+        const batch = writeBatch(db);
+        const snaps = await buscarParcelasAPartirDe(transacaoExcluindo.grupo_id, transacaoExcluindo.parcela_atual);
+        snaps.forEach(documento => {
+          batch.delete(documento.ref);
+        });
+        await batch.commit();
+      } else {
+        await deleteDoc(doc(db, 'users', user.uid, 'transacoes', transacaoExcluindo.id));
+      }
+    });
+    if (salvou) setTransacaoExcluindo(null);
   };
 
   const adicionarCategoria = async (e) => {
@@ -1255,7 +1308,7 @@ export default function App() {
            anoMesItem = fatura.anoMes;
            dataVencItem = fatura.dataVencimento;
         } else if (pTotal > 1) {
-          const dataParcela = new Date(anoVencPix, mesVencPix + i, diaVencPix);
+          const dataParcela = new Date(anoVencPix, mesVencPix + i, Math.min(diaVencPix, new Date(anoVencPix, mesVencPix + i + 1, 0).getDate()));
           anoMesItem = `${dataParcela.getFullYear()}-${String(dataParcela.getMonth() + 1).padStart(2, '0')}`;
           dataVencItem = `${anoMesItem}-${String(dataParcela.getDate()).padStart(2, '0')}`;
         }
@@ -1570,44 +1623,6 @@ export default function App() {
 // ==================== SINCRONIZAÇÃO FIRESTORE (users/{user.uid}) ============
 // ============================================================================
 
-  useEffect(() => {
-    if (!user) return;
-
-    const userDocRef = doc(db, 'users', user.uid);
-
-    const unsubUserDoc = onSnapshot(userDocRef, (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-
-        setBancos(comId(data.bancos));
-        setCartoes(comId(data.cartoes));
-        setContasFixas(comId(data.contas_fixas));
-        setPerfilCarregado(true);
-
-        if (Array.isArray(data.categorias) && data.categorias.length > 0) {
-          setCategorias(data.categorias);
-        }
-        if (data.subcategorias && typeof data.subcategorias === 'object') {
-          setSubcategorias(data.subcategorias);
-        }
-        if (data.orcamentos && typeof data.orcamentos === 'object') {
-          setOrcamentos(data.orcamentos);
-        }
-
-      }
-    });
-
-    const qTransacoesSub = collection(db, 'users', user.uid, 'transacoes');
-    const unsubTransacoes = onSnapshot(qTransacoesSub, (snap) => {
-      const lista = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setTransacoes(lista);
-    });
-
-    return () => {
-      unsubUserDoc();
-      unsubTransacoes();
-    };
-  }, [user]);
 
 // ============================================================================
 // ==================== INÍCIO PARTE 4 DE 4: CÁLCULOS E INTERFACE JSX =========
@@ -1671,6 +1686,24 @@ export default function App() {
 
   if (!isMaster) {
     if (statusAssinatura === 'VERIFICANDO') {
+      if (erroIniciarConta) {
+        return (
+          <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+            <div className="bg-slate-900/80 border border-slate-800 p-8 rounded-3xl w-full max-w-md text-center space-y-4">
+              <p className="text-sm font-semibold text-rose-400">Não foi possível preparar sua conta agora.</p>
+              <p className="text-xs text-slate-400">{erroIniciarConta}</p>
+              <button
+                onClick={iniciarConta}
+                disabled={iniciandoConta}
+                className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-3 rounded-xl text-sm transition disabled:opacity-60"
+              >
+                {iniciandoConta ? 'Tentando...' : 'Tentar de novo'}
+              </button>
+              <button onClick={handleLogout} className="text-xs text-rose-400 hover:underline">Sair da conta</button>
+            </div>
+          </div>
+        );
+      }
       return <div className="min-h-screen bg-slate-950 flex items-center justify-center text-emerald-400 font-medium">Verificando licença...</div>;
     }
 
@@ -1720,7 +1753,7 @@ export default function App() {
     .reduce((acc, t) => acc + Number(t.valor || 0), 0);
 
   const totalDespesas = transacoesFiltradas
-    .filter(t => t.tipo === 'DESPESA' && t.pago !== false && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA')
+    .filter(t => t.tipo === 'DESPESA' && t.pago !== false && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA' && !ehAbatimentoFatura(t))
     .reduce((acc, t) => acc + Number(t.valor || 0), 0);
 
   const saldoAtual = totalReceitas - totalDespesas;
@@ -1862,13 +1895,13 @@ export default function App() {
   if (!categoriaSelecionadaGrafico) {
     dadosGraficoDespesas = categorias.map(cat => {
       const total = transacoesFiltradas
-        .filter(t => t.tipo === 'DESPESA' && t.categoria === cat && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA')
+        .filter(t => t.tipo === 'DESPESA' && t.categoria === cat && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA' && !ehAbatimentoFatura(t))
         .reduce((acc, t) => acc + Number(t.valor || 0), 0);
       return { name: cat, value: total };
     }).filter(item => item.value > 0);
   } else {
     const transacoesDaCategoria = transacoesFiltradas
-      .filter(t => t.tipo === 'DESPESA' && t.categoria === categoriaSelecionadaGrafico && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA');
+      .filter(t => t.tipo === 'DESPESA' && t.categoria === categoriaSelecionadaGrafico && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA' && !ehAbatimentoFatura(t));
     
     const subsMap = {};
     transacoesDaCategoria.forEach(t => {
@@ -2591,7 +2624,7 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   {categorias.filter(cat => cat !== 'Receita').map(cat => {
                     const gastoCat = transacoesFiltradas
-                      .filter(t => t.tipo === 'DESPESA' && t.categoria === cat && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA')
+                      .filter(t => t.tipo === 'DESPESA' && t.categoria === cat && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA' && !ehAbatimentoFatura(t))
                       .reduce((acc, t) => acc + Number(t.valor || 0), 0);
                     
                     const limite = orcamentos[cat] || 0;

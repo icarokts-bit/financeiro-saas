@@ -23,6 +23,11 @@ if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
   }
 }
 
+// Rede de segurança: uma promessa rejeitada sem tratamento encerrava o Node (e com ele o WhatsApp de todos)
+process.on('unhandledRejection', (motivo) => {
+  console.error('⚠️ Promessa rejeitada sem tratamento (servidor continua no ar):', motivo);
+});
+
 const db = admin.firestore();
 const app = express();
 
@@ -297,6 +302,26 @@ function acharCartaoNoTexto(textoLimpo, cartoes, permitirParcial = true) {
   return r.item ? { cartao: r.item } : {};
 }
 
+// Converte números no formato brasileiro para ponto decimal, sem mexer em datas (20/11) nem em
+// vírgulas que separam itens ("pão 5, leite 7"):
+//   "1.500,00" -> "1500.00" | "2.000" -> "2000" | "12,5" -> "12.5" | "12,50" -> "12.50"
+const normalizarValoresBR = (texto) =>
+  String(texto || '')
+    .replace(/\b(\d{1,3}(?:\.\d{3})+),(\d{1,2})\b/g, (_, inteiro, dec) => `${inteiro.replace(/\./g, '')}.${dec}`)
+    .replace(/\b(\d{1,3}(?:\.\d{3})+)\b(?![.,]\d)/g, (m) => m.replace(/\./g, ''))
+    .replace(/(\d),(\d{1,2})\b/g, '$1.$2');
+
+// Acha o valor em dinheiro no texto (já normalizado), ignorando a quantidade de parcelas ("10x", "3 vezes")
+const acharValorNoTexto = (texto) => {
+  for (const m of String(texto || '').matchAll(/\d+(?:\.\d{1,2})?/g)) {
+    const depois = texto.slice(m.index + m[0].length);
+    if (/^\d/.test(depois)) continue;
+    if (/^\s*(?:x\b|vezes\b|parcelas?\b)/i.test(depois)) continue;
+    return m;
+  }
+  return null;
+};
+
 const formatarDataBR = (isoDate) => {
   if (!isoDate || !isoDate.includes('-')) return isoDate || '';
   const [a, m, d] = isoDate.split('-');
@@ -311,6 +336,13 @@ function limparPastaSessaoLocal(userId) {
   }
 }
 
+// Data no mês indicado (mes pode passar de 11: vira o ano), limitando o dia ao último dia daquele mês:
+// dia 31 em fevereiro -> 28/02 (o new Date puro daria 03/03)
+const dataNoMesSemEstourar = (ano, mes, dia) => {
+  const ultimoDia = new Date(ano, mes + 1, 0).getDate();
+  return new Date(ano, mes, Math.min(Number(dia), ultimoDia));
+};
+
 // Função matemática avançada para calcular o mês/dia correto da Fatura do Cartão
 const calcularDataFaturaCartao = (dataCompraIso, diaFechamento, diaVencimento, parcelaAtual = 1) => {
   diaFechamento = Number(diaFechamento);
@@ -324,10 +356,11 @@ const calcularDataFaturaCartao = (dataCompraIso, diaFechamento, diaVencimento, p
   if (diaVencimento < diaFechamento) mesFatura += 1;
   mesFatura += (parcelaAtual - 1);
 
-  const dataVenc = new Date(anoFatura, mesFatura, diaVencimento);
+  // Cartão que vence dia 29/30/31 em mês mais curto vence no último dia do mês (e não escorrega para o mês seguinte)
+  const dataVenc = dataNoMesSemEstourar(anoFatura, mesFatura, diaVencimento);
   const anoRes = dataVenc.getFullYear();
   const mesRes = String(dataVenc.getMonth() + 1).padStart(2, '0');
-  const diaRes = String(diaVencimento).padStart(2, '0');
+  const diaRes = String(dataVenc.getDate()).padStart(2, '0');
 
   return { anoMes: `${anoRes}-${mesRes}`, dataVencimento: `${anoRes}-${mesRes}-${diaRes}` };
 };
@@ -353,7 +386,7 @@ app.get('/', (req, res) => {
   const agora = Date.now();
   if (agora - ultimaVerificacaoPorPing > 5 * 60 * 1000) {
     ultimaVerificacaoPorPing = agora;
-    verificarAlertasVencimento(false).catch(() => {});
+    verificarAlertasVencimento().catch(() => {});
   }
   res.status(200).send(`API FinZap Online (build ${BUILD_ID})`);
 });
@@ -561,24 +594,26 @@ app.post('/webhook/asaas', limiteWebhook, async (req, res) => {
 });
 
 // Dispara para TODOS os usuários: só para uso interno (cron), nunca pelo navegador
+// O cron faz a mesma verificação automática (uma vez por dia por usuário, a partir das 8h):
+// antes ele usava o modo de TESTE e mandava "Teste de Alerta" para todos a cada chamada
 app.get('/verificar-alertas', limiteInterno, validarChaveInterna, async (req, res) => {
-  await verificarAlertasVencimento(true);
+  await verificarAlertasVencimento();
   res.status(200).send('OK - Alertas verificados');
 });
 
 // Teste de alerta: só para o próprio usuário logado
 app.post('/whatsapp/testar-alerta', autenticarUsuario, limiteTesteAlerta, async (req, res) => {
-  await verificarAlertasVencimento(true, req.uid);
+  await verificarAlertasVencimento({ teste: true, apenasUserId: req.uid });
   res.json({ ok: true });
 });
 
 app.post(['/conectar', '/whatsapp/iniciar'], autenticarUsuario, limiteConexaoWpp, async (req, res) => {
   const userId = req.uid;
-  if (!(await verificarAcessoAtivo(userId))) {
-    return res.status(402).json({ error: 'Assinatura necessária para conectar o WhatsApp.' });
-  }
-
   try {
+    if (!(await verificarAcessoAtivo(userId))) {
+      return res.status(402).json({ error: 'Assinatura necessária para conectar o WhatsApp.' });
+    }
+
     // Tira a conexão antiga do mapa ANTES de encerrá-la, para o evento de "fechou" dela ser ignorado
     const sockAntigo = sessions.get(userId);
     sessions.delete(userId);
@@ -665,6 +700,14 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
+      try {
+        await tratarMudancaConexao(update);
+      } catch (e) {
+        console.error(`❌ Erro ao tratar mudança de conexão de ${userId}:`, e);
+      }
+    });
+
+    const tratarMudancaConexao = async (update) => {
       const { connection, lastDisconnect, qr } = update;
       const userRef = db.collection('users').doc(userId);
 
@@ -722,10 +765,12 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
           }, { merge: true }).catch(() => {});
 
         } else if (statusCode === DisconnectReason.connectionReplaced) {
-          // Outra instância/aparelho assumiu a sessão: reconectar só criaria uma briga entre as duas
-          console.warn(`⚠️ Sessão de ${userId} foi aberta em outro lugar (440).`);
+          // Outra instância do servidor abriu a MESMA sessão (acontece em todo deploy/reinício do Railway, quando a
+          // instância nova sobe antes da antiga sair). Quem foi substituída só sai de cena: NÃO grava
+          // "desconectado" no banco, senão a instância nova (que está conectada) fica marcada como desconectada
+          // e a sessão não é restaurada no próximo reinício.
+          console.warn(`⚠️ Sessão de ${userId} assumida por outra instância (440). Esta instância deixa de usá-la.`);
           sessions.delete(userId);
-          await registrarErroWhatsApp(userId, 'O WhatsApp foi aberto em outro lugar e esta conexão foi encerrada. Gere um novo QR Code para reconectar.');
 
         } else if (statusCode === 405) {
           // WhatsApp recusou a versão: tenta uma vez com a versão buscada ao vivo; depois desiste (sem martelar o servidor deles)
@@ -734,6 +779,10 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
           if (n <= 1) {
             console.warn(`⚠️ WhatsApp recusou a versão (405) para ${userId}. Nova tentativa com a versão atual em 3s...`);
             agendarReconexao(userId, 3000, true);
+          } else if (sessaoPareada) {
+            // Aparelho já pareado: não desiste (senão a pessoa precisaria ler o QR de novo); tenta a cada 5 min
+            console.error(`❌ Erro 405 persistente para ${userId} (${detalhe}). Nova tentativa em 5 min. Se continuar, atualize o Baileys ou defina WA_VERSION.`);
+            agendarReconexao(userId, 5 * 60 * 1000, true);
           } else {
             console.error(`❌ Erro 405 persistente para ${userId} (${detalhe}). Atualize o Baileys ou defina WA_VERSION no servidor.`);
             sessions.delete(userId);
@@ -760,9 +809,18 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
           }
         }
       }
+    };
+
+    sock.ev.on('messages.upsert', async (evento) => {
+      try {
+        await tratarMensagemRecebida(evento);
+      } catch (e) {
+        // Sem este try, uma falha aqui (Firestore/WhatsApp fora do ar) derrubava o servidor inteiro
+        console.error(`❌ Erro ao tratar mensagem de ${userId}:`, e);
+      }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    const tratarMensagemRecebida = async ({ messages, type }) => {
       if (type !== 'notify') return;
       const msg = messages[0];
       if (!msg.message) return;
@@ -798,7 +856,8 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         texto.startsWith('🏦') ||
         texto.startsWith('🔄') ||
         texto.startsWith('🟢') ||
-        texto.startsWith('🧠')
+        texto.startsWith('🧠') ||
+        texto.startsWith('🤔')
       ) return;
 
       const meuNumero = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
@@ -832,7 +891,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       }
 
       await processarMensagemInteligente(userId, texto, sock, remoteJid);
-    });
+    };
 
   } catch (err) {
     console.error('❌ Erro ao iniciar WhatsApp:', err);
@@ -842,7 +901,9 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 // ============================================================================
 // 3. ALERTA AUTOMÁTICO NO WHATSAPP
 // ============================================================================
-async function verificarAlertasVencimento(forcarDisparoManual = false, apenasUserId = null) {
+// teste = true: disparo pedido pelo próprio usuário no site (ignora horário e o "já avisei hoje"
+// e responde mesmo quando não há nada vencendo). Sem teste: rotina automática, uma vez por dia.
+async function verificarAlertasVencimento({ teste = false, apenasUserId = null } = {}) {
   try {
     const agora = new Date();
     const brTime = new Date(agora.getTime() - 3 * 60 * 60 * 1000);
@@ -851,7 +912,7 @@ async function verificarAlertasVencimento(forcarDisparoManual = false, apenasUse
     const dataHojeStr = brTime.toISOString().split('T')[0];
     const anoMesAtual = dataHojeStr.slice(0, 7);
 
-    if (!forcarDisparoManual && horaAtual < 8) return;
+    if (!teste && horaAtual < 8) return;
 
     let docsUsuarios;
     if (apenasUserId) {
@@ -867,14 +928,23 @@ async function verificarAlertasVencimento(forcarDisparoManual = false, apenasUse
     docsUsuarios = docsUsuarios.filter(d => temAcessoAtivo(d.data()));
 
     for (const userDoc of docsUsuarios) {
+      // Cada usuário no seu próprio try: uma falha em um não impede o alerta dos outros
+      try {
+        await enviarAlertaDoUsuario(userDoc);
+      } catch (e) {
+        console.error(`Erro ao enviar alerta de vencimento para ${userDoc.id}:`, e);
+      }
+    }
+
+    async function enviarAlertaDoUsuario(userDoc) {
       const userId = userDoc.id;
       const userData = userDoc.data();
 
-      if (!forcarDisparoManual && userData.ultimo_alerta_data === dataHojeStr) continue;
+      if (!teste && userData.ultimo_alerta_data === dataHojeStr) return;
 
       const sock = sessions.get(userId);
       const remoteJid = userJids.get(userId) || userData.whatsapp_jid;
-      if (!sock || !remoteJid) continue;
+      if (!sock || !remoteJid) return;
 
       const contasFixas = userData.contas_fixas || userData.contasFixas || [];
       const cartoes = userData.cartoes || [];
@@ -922,20 +992,23 @@ async function verificarAlertasVencimento(forcarDisparoManual = false, apenasUse
                 `${avisos.join('\n')}\n\n` +
                 `💡 _Você pode dar baixa enviando "paguei [nome da conta] no pix" aqui no WhatsApp!_`
         });
-      } else if (forcarDisparoManual) {
+      } else if (teste) {
         await enviarMensagemSegura(sock, remoteJid, {
           text: `🔔 *Teste de Alerta FinZap (${formatarDataBR(dataHojeStr)})*\n\n✅ Nenhuma conta ou fatura em aberto vence no dia de hoje (Dia ${diaHoje}).`
         });
       }
 
-      await db.collection('users').doc(userId).set({ ultimo_alerta_data: dataHojeStr }, { merge: true });
+      // Marca o dia como avisado (no teste, só se ele de fato mandou os avisos, para não repetir às 8h)
+      if (!teste || avisos.length > 0) {
+        await db.collection('users').doc(userId).set({ ultimo_alerta_data: dataHojeStr }, { merge: true });
+      }
     }
   } catch (e) {
     console.error('Erro ao verificar alertas de vencimento:', e);
   }
 }
 
-setInterval(() => verificarAlertasVencimento(false), 30 * 60 * 1000);
+setInterval(() => verificarAlertasVencimento(), 30 * 60 * 1000);
 
 // ============================================================================
 // 4. EXTRAÇÃO INTELIGENTE DE DADOS
@@ -1108,7 +1181,7 @@ async function gravarItensNoBanco(userId, itens, cartoes, bancos, orcamentos, an
         dataVencItem = fatura.dataVencimento;
         if (i === 0) primeiraFatura = fatura;
       } else if (parcelasTotal > 1) {
-        const dataParcela = new Date(anoVenc, mesVenc + i, diaVenc);
+        const dataParcela = dataNoMesSemEstourar(anoVenc, mesVenc + i, diaVenc);
         anoMesItem = `${dataParcela.getFullYear()}-${String(dataParcela.getMonth() + 1).padStart(2, '0')}`;
         dataVencItem = `${anoMesItem}-${String(dataParcela.getDate()).padStart(2, '0')}`;
       }
@@ -1160,7 +1233,7 @@ async function gravarItensNoBanco(userId, itens, cartoes, bancos, orcamentos, an
     const limiteCat = Number(orcamentos[catFinal] || 0);
     if (limiteCat > 0 && item.tipo === 'DESPESA') {
       const gastoCatMes = todasTransacoes
-        .filter(t => t.anoMes === anoMesPadrao && t.tipo === 'DESPESA' && semAcento(t.categoria) === semAcento(catFinal) && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA')
+        .filter(t => t.anoMes === anoMesPadrao && t.tipo === 'DESPESA' && semAcento(t.categoria) === semAcento(catFinal) && t.metodo !== 'PAGAMENTO_FATURA' && t.metodo !== 'TRANSFERENCIA' && !(t.metodo === 'CREDITO' && Number(t.valor) < 0))
         .reduce((a, b) => a + Number(b.valor || 0), 0);
       const pctCat = Math.round((gastoCatMes / limiteCat) * 100);
       if (pctCat >= 100) alertasExtras += `\n🚨 *Limite da Categoria ${catFinal} Estourado!* (${pctCat}%)`;
@@ -1339,11 +1412,20 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       }
 
       if (pendente.etapa === 'BAIXA_CONTA_BANCO' || pendente.etapa === 'PAGAR_FATURA_BANCO') {
-        const bancoEscolhido = bancos.find(b => {
-          const nBanco = semAcento(b.nome).toLowerCase();
-          return txtLimpo.includes(nBanco) || nBanco.includes(txtLimpo);
-        }) || bancos[0];
-        
+        // Reconhece o banco pelo nome (ou parte dele, "c6"); com um banco só, é ele.
+        // Antes, qualquer resposta não reconhecida caía no primeiro banco da lista sem avisar.
+        const bancoEscolhido =
+          acharPorNome(txtLimpo, bancos, false).item ||
+          acharPorNome(txtLimpo, bancos, true).item ||
+          (bancos.length === 1 ? bancos[0] : null);
+
+        if (!bancoEscolhido) {
+          await enviarMensagemSegura(sock, remoteJid, {
+            text: `🤔 Não reconheci o banco. Responda com: *${bancos.map(b => b.nome).join(', ')}* (ou *cancelar*).`
+          });
+          return;
+        }
+
         if (bancoEscolhido) {
           if (pendente.etapa === 'PAGAR_FATURA_BANCO') {
             const { cartaoNome, valorFatura } = pendente;
@@ -1505,8 +1587,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
 
     // Transferência entre contas
     if (/transferir|transferencia|transferi|passei.*para/i.test(txtLimpo)) {
-      const textoNormTransf = textoUsuario.replace(/(\d+),(\d{2})/g, '$1.$2');
-      const matchVal = textoNormTransf.match(/(\d+\.\d{2}|\d+)/);
+      const matchVal = acharValorNoTexto(normalizarValoresBR(textoUsuario));
       if (matchVal) {
         const valorTransf = parseFloat(matchVal[0]);
         let bancoOrigem = null;
@@ -1596,8 +1677,18 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       }
     }
 
-    // Desfazer
-    const isDesfazer = /^(apagar|excluir|deletar|remover|desfazer|cancelar)\s*(ultimo|ultima|lancamento|gasto)?$/i.test(txtLimpo);
+    // "cancelar" sozinho, sem pergunta pendente, não faz nada (antes apagava o último lançamento sem querer)
+    if (/^(cancelar|esquecer)$/i.test(txtLimpo)) {
+      await enviarMensagemSegura(sock, remoteJid, {
+        text: '🤖 Não há nada pendente para cancelar. Para apagar o último lançamento, envie *apagar último*.'
+      });
+      return;
+    }
+
+    // Desfazer: "desfazer" sozinho ou "apagar/excluir/cancelar último lançamento"
+    const isDesfazer =
+      /^desfazer(\s+(ultimo|ultima|lancamento|gasto))*$/i.test(txtLimpo) ||
+      /^(apagar|excluir|deletar|remover|cancelar)(\s+(o|a|meu|minha))?(\s+(ultimo|ultima|lancamento|gasto))+$/i.test(txtLimpo);
     if (isDesfazer) {
       const ultimoSnap = await db.collection('users').doc(userId).collection('transacoes').orderBy('criadoEm', 'desc').limit(1).get();
       if (!ultimoSnap.empty) {
@@ -1640,7 +1731,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
     }
 
     // Lançamentos normais com aprendizado
-    let textoNormalizado = textoUsuario.replace(/(\d+),(\d{2})/g, '$1.$2');
+    const textoNormalizado = normalizarValoresBR(textoUsuario);
     const partes = textoNormalizado.split(/(?:,|\s+e\s+)/gi).map(p => p.trim()).filter(Boolean);
     let itensExtraidos = [];
 
@@ -1650,7 +1741,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       const vencimentoExplicito = /\b(vence|vencimento|a pagar|a receber)\b/i.test(pLimpo);
       let isAgendado = Boolean(infoVenc) || vencimentoExplicito;
       const parteSemData = infoVenc ? parte.replace(infoVenc.trechoRemovido, ' ') : parte;
-      const matchValor = parteSemData.match(/(\d+\.\d{2}|\d+)/);
+      const matchValor = acharValorNoTexto(parteSemData);
       if (!matchValor) continue;
 
       const valorTotal = parseFloat(matchValor[0]);
@@ -1686,7 +1777,12 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
         else if (/dinheiro/i.test(pLimpo)) metodo = 'DINHEIRO';
       }
 
-      let descricao = parteSemData.replace(/\b(comprei|gastei|paguei|no pix|no debito|pix|debito|reais|r\$|de|do|da|no|na|em)\b/gi, ' ').replace(matchValor[0], '').trim();
+      // Tira o valor pela posição exata (o mesmo número pode aparecer antes, como em "10x")
+      let descricao = (parteSemData.slice(0, matchValor.index) + ' ' + parteSemData.slice(matchValor.index + matchValor[0].length))
+        .replace(/\b\d+\s*(?:x|vezes|parcelas?)\b/gi, ' ')
+        .replace(/\b(comprei|gastei|paguei|no pix|no debito|pix|debito|reais|r\$|de|do|da|no|na|em)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       descricao = descricao.charAt(0).toUpperCase() + descricao.slice(1);
 
       // No cartão de crédito a data informada é a data da COMPRA (a fatura sai do fechamento do cartão),
@@ -1764,14 +1860,31 @@ async function restaurarSessoesAtivas() {
       doc.ref.set({ whatsapp_status: 'DISCONNECTED', whatsapp_qrcode: null, whatsapp_qr_em: null }, { merge: true }).catch(() => {});
     });
 
+    // 1) Restaura toda sessão PAREADA que está no volume, mesmo que o banco diga "desconectado"
+    //    (o status pode ter ficado errado numa queda ou num deploy). Quem desconecta pelo site
+    //    tem a pasta apagada, então não volta sozinho.
+    const restaurados = new Set();
+    const pastas = fs.existsSync(AUTH_BASE_DIR) ? fs.readdirSync(AUTH_BASE_DIR) : [];
+    for (const pasta of pastas) {
+      if (!pasta.startsWith('session_')) continue;
+      const userId = pasta.slice('session_'.length);
+      try {
+        const creds = JSON.parse(fs.readFileSync(path.join(AUTH_BASE_DIR, pasta, 'creds.json'), 'utf8'));
+        if (!creds?.registered) continue; // QR nunca lido: não há o que restaurar
+      } catch (e) {
+        continue; // sem creds.json válido
+      }
+      restaurados.add(userId);
+      startWhatsAppForUser(userId);
+    }
+    console.log(`♻️ Sessões do WhatsApp restauradas do volume: ${restaurados.size}`);
+
+    // 2) Quem está marcado como conectado mas não tem sessão no volume perdeu a sessão de verdade
     const usersSnap = await db.collection('users').where('whatsapp_status', '==', 'CONNECTED').get();
     usersSnap.forEach(doc => {
-      const userAuthDir = path.join(AUTH_BASE_DIR, `session_${doc.id}`);
-      if (fs.existsSync(userAuthDir)) {
-        startWhatsAppForUser(doc.id);
-      } else {
-        doc.ref.set({ whatsapp_status: 'DISCONNECTED', whatsapp_qrcode: null }, { merge: true }).catch(() => {});
-      }
+      if (restaurados.has(doc.id)) return;
+      console.warn(`⚠️ ${doc.id} estava conectado, mas não há sessão salva no volume: será preciso ler o QR de novo.`);
+      doc.ref.set({ whatsapp_status: 'DISCONNECTED', whatsapp_qrcode: null }, { merge: true }).catch(() => {});
     });
   } catch (err) {
     console.error('Erro ao restaurar sessões ativas:', err);
@@ -1791,5 +1904,8 @@ app.listen(PORT, () => {
   console.log(`🚀 Servidor rodando na porta ${PORT} | Auth Dir: ${AUTH_BASE_DIR} | build ${BUILD_ID}`);
   if (!process.env.ASAAS_WEBHOOK_TOKEN) console.warn('⚠️ ASAAS_WEBHOOK_TOKEN não definido: o webhook do Asaas será recusado.');
   if (!process.env.ASAAS_API_KEY) console.warn('⚠️ ASAAS_API_KEY não definido: cobranças ficam indisponíveis.');
+  if (!process.env.RAILWAY_VOLUME_MOUNT_PATH) {
+    console.warn('⚠️ RAILWAY_VOLUME_MOUNT_PATH não definido: as sessões do WhatsApp ficam numa pasta temporária e SOMEM a cada deploy/reinício (todos precisarão ler o QR de novo). Crie um Volume no Railway.');
+  }
   restaurarSessoesAtivas();
 });
