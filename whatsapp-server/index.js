@@ -1146,7 +1146,7 @@ const valorGastoNaSemana = (t) => {
 
 // Monta o texto do resumo da semana que termina em hojeIso (últimos 7 dias, hoje incluído).
 // Retorna null quando não houve nenhum movimento na semana.
-function montarResumoSemanal({ hojeIso, transacoes, orcamentos = {} }) {
+function montarResumoSemanal({ hojeIso, transacoes, orcamentos = {}, metas = [] }) {
   const brl = (v) => `R$ ${Number(v || 0).toFixed(2)}`;
   const inicio = somarDiasIso(hojeIso, -6);
   const inicioAnterior = somarDiasIso(hojeIso, -13);
@@ -1220,6 +1220,16 @@ function montarResumoSemanal({ hojeIso, transacoes, orcamentos = {} }) {
     linhas.push('', `📅 Próximos 7 dias: ${proximas.length} conta(s) a pagar, somando *${brl(total)}*`);
   }
 
+  // Metas e cofrinhos: progresso de cada uma
+  const metasAtivas = (metas || []).filter(m => Number(m.valorAlvo) > 0);
+  if (metasAtivas.length > 0) {
+    linhas.push('', '🐷 *Metas*');
+    for (const m of metasAtivas) {
+      const pct = Math.round((Number(m.guardado || 0) / Number(m.valorAlvo)) * 100);
+      linhas.push(`• ${m.nome}: ${pct}% (${brl(m.guardado)} de ${brl(m.valorAlvo)})${pct >= 100 ? ' 🎉' : ''}`);
+    }
+  }
+
   linhas.push('', '_Envie "resumo da semana" quando quiser ver de novo._');
   return linhas.join('\n');
 }
@@ -1236,7 +1246,7 @@ async function enviarResumoSemanal(userId, sock, remoteJid, { avisarSeVazio = fa
   const hojeIso = hojeBR();
   const userSnap = await db.collection('users').doc(userId).get();
   const transacoes = await buscarTransacoesParaResumo(userId, hojeIso);
-  const texto = montarResumoSemanal({ hojeIso, transacoes, orcamentos: userSnap.data()?.orcamentos || {} });
+  const texto = montarResumoSemanal({ hojeIso, transacoes, orcamentos: userSnap.data()?.orcamentos || {}, metas: userSnap.data()?.metas || [] });
   if (texto) {
     await enviarMensagemSegura(sock, remoteJid, { text: texto });
   } else if (avisarSeVazio) {
@@ -1527,6 +1537,95 @@ function responderFaturas({ txtLimpo, cartoes, transacoes, anoMesAtual }) {
   return `${resumo.map(bloco).join('\n\n')}\n\n💰 Total das faturas de ${nomeDoMes(anoMesAtual)}: *${brlTexto(totalFaturas)}*`;
 }
 
+// ============================================================================
+// 3e. METAS E COFRINHOS (campo "metas" no documento do usuário: [{ id, nome, valorAlvo, guardado, prazo }])
+// ============================================================================
+const MESES_POR_NOME = { janeiro: 1, fevereiro: 2, marco: 3, abril: 4, maio: 5, junho: 6, julho: 7, agosto: 8, setembro: 9, outubro: 10, novembro: 11, dezembro: 12 };
+const ultimoDiaDoMesIso = (ano, mes) => dataNoMesIso(`${ano}-${String(mes).padStart(2, '0')}`, 31);
+
+// Prazo escrito depois de "até": "31/07/2027", "07/2027", "07/27", "julho", "julho de 2027".
+// Retorna { prazo: 'AAAA-MM-DD', trecho } ou null. Mês sem ano = a próxima vez que esse mês chegar.
+function extrairPrazo(txtLimpo, hojeIso) {
+  const [anoHoje, mesHoje] = hojeIso.split('-').map(Number);
+  const ano4 = (a) => (String(a).length === 2 ? 2000 + Number(a) : Number(a));
+  let m = txtLimpo.match(/\bate\s+(\d{1,2})\/(\d{1,2})\/(\d{2,4})\b/);
+  if (m) return { prazo: `${ano4(m[3])}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`, trecho: m[0] };
+  m = txtLimpo.match(/\bate\s+(\d{1,2})\/(\d{2,4})\b/);
+  if (m) return { prazo: ultimoDiaDoMesIso(ano4(m[2]), Number(m[1])), trecho: m[0] };
+  m = txtLimpo.match(/\bate\s+(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)(?:\s+(?:de\s+)?(\d{4}))?\b/);
+  if (m) {
+    const mes = MESES_POR_NOME[m[1]];
+    const ano = m[2] ? Number(m[2]) : (mes > mesHoje ? anoHoje : anoHoje + 1);
+    return { prazo: ultimoDiaDoMesIso(ano, mes), trecho: m[0] };
+  }
+  return null;
+}
+
+// Meses inteiros entre hoje e o prazo (no mínimo 1), para dizer quanto guardar por mês
+const mesesAtePrazo = (hojeIso, prazoIso) => {
+  const [a1, m1] = hojeIso.split('-').map(Number);
+  const [a2, m2] = prazoIso.split('-').map(Number);
+  return Math.max(1, (a2 - a1) * 12 + (m2 - m1));
+};
+
+function descreverMeta(meta, hojeIso) {
+  const alvo = Number(meta.valorAlvo || 0);
+  const guardado = Number(meta.guardado || 0);
+  const pct = alvo > 0 ? Math.round((guardado / alvo) * 100) : 0;
+  const cheios = Math.max(0, Math.min(10, Math.round(pct / 10)));
+  const barra = '▓'.repeat(cheios) + '░'.repeat(10 - cheios);
+  const linhas = [`🐷 *${meta.nome}*: ${brlTexto(guardado)} de ${brlTexto(alvo)} (${pct}%)`, barra];
+  const falta = alvo - guardado;
+  if (falta <= 0) {
+    linhas.push('🎉 Meta batida!');
+  } else if (meta.prazo) {
+    if (meta.prazo < hojeIso) {
+      linhas.push(`Faltam ${brlTexto(falta)} • prazo (${formatarDataBR(meta.prazo)}) já passou`);
+    } else {
+      const meses = mesesAtePrazo(hojeIso, meta.prazo);
+      linhas.push(`Faltam ${brlTexto(falta)} até ${formatarDataBR(meta.prazo)} • guarde *${brlTexto(falta / meses)}/mês*`);
+    }
+  } else {
+    linhas.push(`Faltam ${brlTexto(falta)}`);
+  }
+  return linhas.join('\n');
+}
+
+const listarMetasTexto = (metas, hojeIso) => metas.length === 0
+  ? '🎯 Você ainda não tem metas.\nCrie uma assim: *nova meta viagem 5000 até julho* (o prazo é opcional) ou pelo site.'
+  : `🎯 *Suas metas*\n\n${metas.map(m => descreverMeta(m, hojeIso)).join('\n\n')}\n\n_Para guardar: "guardei 200 na ${semAcento(metas[0].nome)}"_`;
+
+// "nova meta viagem 5000 até julho" -> { nome, valorAlvo, prazo } (ou { erro })
+function interpretarNovaMeta(textoUsuario, hojeIso) {
+  const resto = textoUsuario.replace(/^\s*(nova meta|criar meta|meta nova|novo cofrinho|criar cofrinho)\s*/i, '');
+  const restoLimpo = semAcento(resto);
+  const prazoInfo = extrairPrazo(restoLimpo, hojeIso);
+  const semPrazo = prazoInfo ? restoLimpo.replace(prazoInfo.trecho, ' ') : restoLimpo;
+  const normalizado = normalizarValoresBR(semPrazo);
+  const valor = acharValorNoTexto(normalizado);
+  if (!valor) return { erro: 'Não achei o valor da meta. Exemplo: *nova meta viagem 5000 até julho*' };
+  const nomeBruto = (normalizado.slice(0, valor.index) + ' ' + normalizado.slice(valor.index + valor[0].length))
+    .replace(/r\$|\breais\b|\bno valor\b/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/(\s+(de|para|pra|com|no|na|em))+$/, '').trim(); // "viagem de [5000]" -> "viagem"
+  if (!nomeBruto) return { erro: 'Faltou o nome da meta. Exemplo: *nova meta viagem 5000*' };
+  // Mantém a grafia original (com acento) quando dá para achar o nome no texto digitado
+  const original = resto.split(/\s+/).filter(p => nomeBruto.split(' ').includes(semAcento(p).replace(/[^a-z0-9]/g, ''))).join(' ');
+  const nome = (original || nomeBruto).replace(/^./, c => c.toUpperCase());
+  return { nome, valorAlvo: parseFloat(valor[0]), prazo: prazoInfo?.prazo || null };
+}
+
+// Grava a mudança nas metas de forma atômica (o site pode estar mexendo ao mesmo tempo)
+async function atualizarMetas(userId, alterar) {
+  const ref = db.collection('users').doc(userId);
+  return db.runTransaction(async (t) => {
+    const snap = await t.get(ref);
+    const metas = Array.isArray(snap.data()?.metas) ? snap.data().metas : [];
+    const resultado = alterar(metas);
+    if (resultado?.metas) t.set(ref, { metas: resultado.metas }, { merge: true });
+    return resultado;
+  });
+}
+
 const TEXTO_AJUDA =
   '🤖 *O que você pode me mandar*\n\n' +
   '*Lançar*\n' +
@@ -1543,6 +1642,10 @@ const TEXTO_AJUDA =
   '• fatura / fatura do c6 / limite\n' +
   '• resumo da semana\n' +
   '• contas a vencer\n\n' +
+  '*Metas*\n' +
+  '• nova meta viagem 5000 até julho\n' +
+  '• guardei 200 na viagem / retirei 100 da viagem\n' +
+  '• metas\n\n' +
   '*Corrigir*\n' +
   '• paguei a luz no pix (dar baixa)\n' +
   '• desfazer (apaga o último lançamento)';
@@ -2144,6 +2247,70 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
           return;
         }
       }
+    }
+
+    // ===== Metas e cofrinhos =====
+    const metasUsuario = Array.isArray(userData.metas) ? userData.metas : [];
+
+    if (/^(metas?|minhas metas|cofrinhos?|meus cofrinhos)\??$/i.test(txtLimpo)) {
+      await enviarMensagemSegura(sock, remoteJid, { text: listarMetasTexto(metasUsuario, hojeStr) });
+      return;
+    }
+
+    if (/^(nova meta|criar meta|meta nova|novo cofrinho|criar cofrinho)\b/i.test(txtLimpo)) {
+      const nova = interpretarNovaMeta(textoUsuario, hojeStr);
+      if (nova.erro) {
+        await enviarMensagemSegura(sock, remoteJid, { text: `🎯 ${nova.erro}` });
+        return;
+      }
+      const meta = { id: `meta_${Date.now()}`, nome: nova.nome, valorAlvo: nova.valorAlvo, guardado: 0, prazo: nova.prazo, criadoEm: hojeStr };
+      await atualizarMetas(userId, (metas) => ({ metas: [...metas, meta] }));
+      await enviarMensagemSegura(sock, remoteJid, {
+        text: `🎯 *Meta criada!*\n\n${descreverMeta(meta, hojeStr)}\n\n_Para guardar: "guardei 200 na ${semAcento(meta.nome)}"_`
+      });
+      return;
+    }
+
+    const ehGuardar = /^(guardei|guardar|poupei|juntei|depositei|reservei)\b/i.test(txtLimpo);
+    const ehRetirar = /^(retirei|retirar|resgatei|resgatar|saquei|tirei)\b/i.test(txtLimpo);
+    if (ehGuardar || ehRetirar) {
+      const metaCitada = acharPorNome(txtLimpo, metasUsuario, true).item;
+      // Guardar com uma meta só: é ela. Retirar exige citar a meta (ou "meta/cofrinho"), para não confundir com outros textos
+      const meta = metaCitada || (metasUsuario.length === 1 && (ehGuardar || /\b(meta|cofrinho)\b/i.test(txtLimpo)) ? metasUsuario[0] : null);
+      const valor = acharValorNoTexto(normalizarValoresBR(textoUsuario));
+
+      if (meta && valor) {
+        const delta = (ehRetirar ? -1 : 1) * parseFloat(valor[0]);
+        const resultado = await atualizarMetas(userId, (metas) => {
+          const idx = metas.findIndex(m => m.id === meta.id);
+          if (idx === -1) return { erro: 'Essa meta não existe mais.' };
+          const atual = Number(metas[idx].guardado || 0);
+          if (atual + delta < 0) return { erro: `A meta ${metas[idx].nome} só tem ${brlTexto(atual)} guardados.` };
+          const novas = metas.map((m, i) => (i === idx ? { ...m, guardado: Math.round((atual + delta) * 100) / 100 } : m));
+          return { metas: novas, meta: novas[idx] };
+        });
+        await enviarMensagemSegura(sock, remoteJid, {
+          text: resultado.erro
+            ? `🎯 ${resultado.erro}`
+            : `🎯 *${ehRetirar ? 'Retirada registrada' : 'Guardado!'}* ${ehRetirar ? '−' : '+'}${brlTexto(Math.abs(delta))}\n\n${descreverMeta(resultado.meta, hojeStr)}`
+        });
+        return;
+      }
+      if (ehGuardar && metasUsuario.length === 0) {
+        await enviarMensagemSegura(sock, remoteJid, { text: listarMetasTexto([], hojeStr) });
+        return;
+      }
+      if (ehGuardar && !meta) {
+        await enviarMensagemSegura(sock, remoteJid, {
+          text: `🎯 Em qual meta? Responda assim: *guardei ${valor ? valor[0] : '200'} na ${semAcento(metasUsuario[0].nome)}*\nSuas metas: ${metasUsuario.map(m => m.nome).join(', ')}`
+        });
+        return;
+      }
+      if (ehGuardar && !valor) {
+        await enviarMensagemSegura(sock, remoteJid, { text: `🎯 Quanto você guardou? Exemplo: *guardei 200 na ${semAcento(meta.nome)}*` });
+        return;
+      }
+      // "tirei ..." sem meta citada segue o fluxo normal (pode ser um lançamento)
     }
 
     // Transferência entre contas

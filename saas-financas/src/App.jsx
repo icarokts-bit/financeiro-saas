@@ -8,7 +8,7 @@ import {
   FileText, Clock, CreditCard, Landmark, FolderPlus, QrCode, Users,
   Calendar, ChevronLeft, ChevronRight, AlertTriangle, ShieldAlert,
   TrendingUp, TrendingDown, BrainCircuit, Target, Search, Edit3,
-  Trash2, BellRing, Zap, ArrowRightLeft, Plus, MessageSquare, Send, X
+  Trash2, BellRing, Zap, ArrowRightLeft, Plus, MessageSquare, Send, X, PiggyBank
 } from 'lucide-react';
 import Onboarding from './Onboarding.jsx';
 import {
@@ -248,6 +248,8 @@ export default function App() {
   const [cartoes, setCartoes] = useState([]);
   const [bancos, setBancos] = useState([]);
   const [contasFixas, setContasFixas] = useState([]);
+  const [metas, setMetas] = useState([]);
+  const [metaForm, setMetaForm] = useState({ nome: '', valorAlvo: '', prazo: '' });
   const [categorias, setCategorias] = useState(CATEGORIAS_PADRAO);
   const [subcategorias, setSubcategorias] = useState(SUBCATEGORIAS_PADRAO);
   const [orcamentos, setOrcamentos] = useState({});
@@ -366,6 +368,7 @@ export default function App() {
         setBancos(comId(data.bancos));
         setCartoes(comId(data.cartoes));
         setContasFixas(comId(data.contas_fixas));
+        setMetas(comId(data.metas));
         setPerfilCarregado(true);
       }
 
@@ -833,6 +836,48 @@ export default function App() {
       case 'CREDITO': return `Cobrado no cartão ${cf.conta}`;
       default: return 'Só lembrete (não lança)';
     }
+  };
+
+  // ===== Metas e cofrinhos (mesmo campo "metas" que o robô do WhatsApp usa) =====
+  const criarMeta = async (e) => {
+    e.preventDefault();
+    const valorAlvo = parseFloat(String(metaForm.valorAlvo).replace(',', '.'));
+    if (!metaForm.nome.trim() || !valorAlvo || valorAlvo <= 0 || !user) return alert('Informe o nome e o valor da meta.');
+    const nova = {
+      id: `meta_${Date.now()}`,
+      nome: metaForm.nome.trim(),
+      valorAlvo,
+      guardado: 0,
+      prazo: metaForm.prazo || null,
+      criadoEm: hojeIso
+    };
+    const salvou = await tentarSalvar(() => atualizarListaDoUsuario(user.uid, 'metas', (lista) => [...lista, nova]));
+    if (salvou) setMetaForm({ nome: '', valorAlvo: '', prazo: '' });
+  };
+
+  const movimentarMeta = async (meta, sinal) => {
+    const texto = window.prompt(sinal > 0 ? `Quanto você guardou em "${meta.nome}"?` : `Quanto você retirou de "${meta.nome}"?`);
+    if (texto === null) return;
+    const valor = parseFloat(String(texto).replace(/\./g, '').replace(',', '.'));
+    if (!valor || valor <= 0) return alert('Valor inválido.');
+    if (sinal < 0 && valor > Number(meta.guardado || 0)) return alert(`Essa meta só tem R$ ${Number(meta.guardado || 0).toFixed(2)} guardados.`);
+    await tentarSalvar(() => atualizarListaDoUsuario(user.uid, 'metas', (lista) =>
+      lista.map(m => (m.id === meta.id ? { ...m, guardado: Math.round((Number(m.guardado || 0) + sinal * valor) * 100) / 100 } : m))
+    ));
+  };
+
+  const excluirMeta = async (meta) => {
+    if (!window.confirm(`Excluir a meta "${meta.nome}"?`)) return;
+    await tentarSalvar(() => atualizarListaDoUsuario(user.uid, 'metas', (lista) => lista.filter(m => m.id !== meta.id)));
+  };
+
+  // Quanto guardar por mês para bater a meta no prazo (meses inteiros até o prazo, no mínimo 1)
+  const guardarPorMes = (meta) => {
+    const falta = Number(meta.valorAlvo || 0) - Number(meta.guardado || 0);
+    if (!meta.prazo || falta <= 0 || meta.prazo < hojeIso) return null;
+    const [a1, m1] = hojeIso.split('-').map(Number);
+    const [a2, m2] = meta.prazo.split('-').map(Number);
+    return falta / Math.max(1, (a2 - a1) * 12 + (m2 - m1));
   };
 
   const excluirContaFixa = (id) =>
@@ -2691,6 +2736,73 @@ export default function App() {
                     );
                   })}
                 </div>
+              </div>
+
+              {/* METAS E COFRINHOS */}
+              <div className="bg-slate-900/60 backdrop-blur-xl border border-slate-800/80 p-5 rounded-2xl space-y-4 shadow-xl">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                      <PiggyBank className="w-4 h-4 text-emerald-400" /> Metas e Cofrinhos
+                    </h2>
+                    <p className="text-[11px] text-slate-400 mt-1">Separe dinheiro para seus objetivos. Pelo WhatsApp: "guardei 200 na viagem".</p>
+                  </div>
+                </div>
+
+                <form onSubmit={criarMeta} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <input type="text" placeholder="Meta (ex: Viagem, Reserva)" value={metaForm.nome} onChange={e => setMetaForm({ ...metaForm, nome: e.target.value })} className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                  <input type="number" step="0.01" placeholder="Valor (R$)" value={metaForm.valorAlvo} onChange={e => setMetaForm({ ...metaForm, valorAlvo: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                  <input type="date" title="Prazo (opcional)" value={metaForm.prazo} onChange={e => setMetaForm({ ...metaForm, prazo: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200" />
+                  <button type="submit" className="sm:col-span-4 bg-slate-800 hover:bg-slate-700 text-emerald-400 py-2.5 rounded-xl font-semibold text-xs transition">+ Criar Meta</button>
+                </form>
+
+                {metas.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-2">Nenhuma meta ainda. Crie a primeira acima.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    {metas.map(meta => {
+                      const alvo = Number(meta.valorAlvo || 0);
+                      const guardado = Number(meta.guardado || 0);
+                      const pct = alvo > 0 ? Math.round((guardado / alvo) * 100) : 0;
+                      const batida = guardado >= alvo && alvo > 0;
+                      const porMes = guardarPorMes(meta);
+                      const prazoVencido = meta.prazo && meta.prazo < hojeIso && !batida;
+                      return (
+                        <div key={meta.id} className={`p-4 rounded-xl border ${batida ? 'bg-emerald-950/20 border-emerald-500/40' : 'bg-slate-950/60 border-slate-800/80'}`}>
+                          <div className="flex justify-between items-start gap-2 mb-2">
+                            <div className="min-w-0">
+                              <p className="font-medium text-sm text-slate-200 truncate">{meta.nome}</p>
+                              <p className="text-[11px] text-slate-400">
+                                R$ {guardado.toFixed(2)} de R$ {alvo.toFixed(2)}
+                                {meta.prazo && <> • até {meta.prazo.split('-').reverse().join('/')}</>}
+                              </p>
+                            </div>
+                            <span className={`text-xs font-bold shrink-0 ${batida ? 'text-emerald-400' : 'text-slate-300'}`}>{batida ? '🎉 ' : ''}{pct}%</span>
+                          </div>
+                          <div className="w-full bg-slate-800/80 h-2 rounded-full overflow-hidden mb-2">
+                            <div className="h-full bg-emerald-500 transition-all duration-500" style={{ width: `${Math.min(pct, 100)}%` }}></div>
+                          </div>
+                          <p className="text-[11px] mb-3">
+                            {batida ? (
+                              <span className="text-emerald-400 font-semibold">Meta batida!</span>
+                            ) : prazoVencido ? (
+                              <span className="text-rose-400">Prazo passou • faltam R$ {(alvo - guardado).toFixed(2)}</span>
+                            ) : porMes ? (
+                              <span className="text-slate-400">Faltam R$ {(alvo - guardado).toFixed(2)} • guarde <strong className="text-emerald-400">R$ {porMes.toFixed(2)}/mês</strong></span>
+                            ) : (
+                              <span className="text-slate-400">Faltam R$ {(alvo - guardado).toFixed(2)}</span>
+                            )}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button onClick={() => movimentarMeta(meta, 1)} className="flex-1 text-[11px] bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-1.5 rounded-lg transition">+ Guardar</button>
+                            <button onClick={() => movimentarMeta(meta, -1)} disabled={guardado <= 0} className="flex-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-1.5 rounded-lg transition disabled:opacity-60">− Retirar</button>
+                            <button onClick={() => excluirMeta(meta)} className="text-slate-500 hover:text-rose-400 p-1"><Trash2 className="w-3.5 h-3.5" /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* GRÁFICOS */}
