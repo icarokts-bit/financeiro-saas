@@ -391,8 +391,16 @@ app.get('/', (req, res) => {
   res.status(200).send(`API FinZap Online (build ${BUILD_ID})`);
 });
 
-const ASAAS_API_URL = process.env.ASAAS_API_URL || 'https://sandbox.asaas.com/api/v3';
 const ASAAS_API_KEY = process.env.ASAAS_API_KEY;
+
+// Ambiente do Asaas: ASAAS_API_URL manda; sem ela, descobre pela chave
+// (produção começa com "$aact_prod_", testes/sandbox com "$aact_hmlg_").
+// Antes ia sempre para o sandbox, e uma chave de produção falhava em todas as cobranças.
+const ASAAS_URL_PRODUCAO = 'https://api.asaas.com/v3';
+const ASAAS_URL_SANDBOX = 'https://sandbox.asaas.com/api/v3';
+const ASAAS_API_URL = process.env.ASAAS_API_URL
+  || (ASAAS_API_KEY && ASAAS_API_KEY.includes('_prod_') ? ASAAS_URL_PRODUCAO : ASAAS_URL_SANDBOX);
+const ASAAS_AMBIENTE = ASAAS_API_URL.includes('sandbox') ? 'TESTES (sandbox)' : 'PRODUÇÃO';
 
 // ============================================================================
 // CONTAS: TESTE GRÁTIS, ASSINATURA E PAINEL MASTER (tudo definido NO SERVIDOR)
@@ -1911,6 +1919,7 @@ app.listen(PORT, () => {
   console.log(`🚀 Servidor rodando na porta ${PORT} | Auth Dir: ${AUTH_BASE_DIR} | build ${BUILD_ID}`);
   if (!process.env.ASAAS_WEBHOOK_TOKEN) console.warn('⚠️ ASAAS_WEBHOOK_TOKEN não definido: o webhook do Asaas será recusado.');
   if (!process.env.ASAAS_API_KEY) console.warn('⚠️ ASAAS_API_KEY não definido: cobranças ficam indisponíveis.');
+  else console.log(`💳 Asaas em ${ASAAS_AMBIENTE} (${ASAAS_API_URL})`);
   if (!MASTER_UID) console.warn('⚠️ MASTER_UID não definido: a conta master é reconhecida só pelo e-mail. Defina o UID da sua conta para mais segurança.');
   if (!process.env.RAILWAY_VOLUME_MOUNT_PATH) {
     console.warn('⚠️ RAILWAY_VOLUME_MOUNT_PATH não definido: as sessões do WhatsApp ficam numa pasta temporária e SOMEM a cada deploy/reinício (todos precisarão ler o QR de novo). Crie um Volume no Railway.');
