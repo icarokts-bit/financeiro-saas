@@ -692,7 +692,9 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     const { state, saveCreds } = await useMultiFileAuthState(userAuthDir);
     const { version, origem: origemVersao } = await obterVersaoWhatsApp(forcarVersaoNova);
     console.log(`📦 Versão do WhatsApp para ${userId}: ${version ? version.join('.') : 'padrão'} (${origemVersao})`);
-    const sessaoPareada = !!state.creds?.registered;
+    // Pareada = já tem o número conectado (creds.me). O campo "registered" só vira true no pareamento
+    // por CÓDIGO; pelo QR Code ele continua false, e o servidor achava que a sessão não estava pareada.
+    const sessaoPareada = !!state.creds?.me?.id;
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
@@ -1909,15 +1911,20 @@ async function restaurarSessoesAtivas() {
     //    (o status pode ter ficado errado numa queda ou num deploy). Quem desconecta pelo site
     //    tem a pasta apagada, então não volta sozinho.
     const restaurados = new Set();
-    const pastas = fs.existsSync(AUTH_BASE_DIR) ? fs.readdirSync(AUTH_BASE_DIR) : [];
+    const pastas = (fs.existsSync(AUTH_BASE_DIR) ? fs.readdirSync(AUTH_BASE_DIR) : []).filter(p => p.startsWith('session_'));
+    console.log(`📂 Pastas de sessão no volume (${AUTH_BASE_DIR}): ${pastas.length}`);
     for (const pasta of pastas) {
-      if (!pasta.startsWith('session_')) continue;
       const userId = pasta.slice('session_'.length);
       try {
         const creds = JSON.parse(fs.readFileSync(path.join(AUTH_BASE_DIR, pasta, 'creds.json'), 'utf8'));
-        if (!creds?.registered) continue; // QR nunca lido: não há o que restaurar
+        // Pareada = tem o número conectado (creds.me). "registered" NÃO serve: no pareamento por QR ele fica false.
+        if (!creds?.me?.id) {
+          console.log(`   ${userId}: QR nunca foi lido nessa sessão, ignorada`);
+          continue;
+        }
       } catch (e) {
-        continue; // sem creds.json válido
+        console.warn(`   ${userId}: creds.json ausente ou ilegível (${e.code || e.message}), ignorada`);
+        continue;
       }
       restaurados.add(userId);
       startWhatsAppForUser(userId);
