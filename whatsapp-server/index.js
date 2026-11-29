@@ -250,9 +250,14 @@ const registrarErroWhatsApp = (userId, texto) =>
   }, { merge: true }).catch(() => {});
 
 // Reconexão agendada que é cancelada se o usuário pedir nova conexão/desconexão enquanto espera
+// Fica true quando o Railway manda o servidor parar (deploy/reinício): a partir daí nada reconecta
+// nem grava "desconectado" no banco — a instância nova é que assume as sessões.
+let servidorEncerrando = false;
+
 const agendarReconexao = (userId, esperaMs, forcarVersaoNova = false) => {
   const geracao = geracaoSessao.get(userId) || 0;
   setTimeout(() => {
+    if (servidorEncerrando) return;
     if ((geracaoSessao.get(userId) || 0) !== geracao) return;
     startWhatsAppForUser(userId, forcarVersaoNova);
   }, esperaMs);
@@ -754,6 +759,8 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       }
 
       if (connection === 'close') {
+        // Servidor sendo desligado no deploy: a conexão foi fechada por nós; não mexe no banco nem reconecta
+        if (servidorEncerrando) return;
         // Conexão antiga ou substituída (ex.: o usuário pediu um novo QR): ignora, quem vale é a atual
         if (sessions.get(userId) !== sock) return;
 
@@ -1936,6 +1943,26 @@ app.use((err, req, res, next) => {
   console.error('Erro não tratado:', err);
   res.status(500).json({ error: 'Erro interno.' });
 });
+
+// Desligamento organizado (o Railway manda SIGTERM em todo deploy/reinício).
+// Antes o processo morria na hora, às vezes no meio da gravação da sessão (creds.json),
+// e a sessão corrompida obrigava a ler o QR Code de novo.
+// Aqui: para de reconectar, fecha cada conexão SEM deslogar (a sessão continua válida para a
+// instância nova), espera as gravações pendentes terminarem e só então sai.
+async function encerrarComCalma(sinal) {
+  if (servidorEncerrando) return;
+  servidorEncerrando = true;
+  console.log(`🛑 ${sinal} recebido: encerrando ${sessions.size} conexão(ões) do WhatsApp sem deslogar...`);
+  for (const [, sock] of sessions) {
+    try { sock.end(undefined); } catch (e) { /* já fechada */ }
+  }
+  sessions.clear();
+  await new Promise(r => setTimeout(r, 3000)); // tempo para as últimas gravações da sessão no volume
+  console.log('👋 Servidor encerrado.');
+  process.exit(0);
+}
+process.on('SIGTERM', () => encerrarComCalma('SIGTERM'));
+process.on('SIGINT', () => encerrarComCalma('SIGINT'));
 
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
