@@ -294,6 +294,10 @@ export default function App() {
   const [fixaNome, setFixaNome] = useState('');
   const [fixaValor, setFixaValor] = useState('');
   const [fixaDia, setFixaDia] = useState('');
+  const [fixaTipo, setFixaTipo] = useState('DESPESA');
+  const [fixaRecorrencia, setFixaRecorrencia] = useState('LEMBRETE');
+  const [fixaConta, setFixaConta] = useState('');
+  const [fixaCategoria, setFixaCategoria] = useState('Contas');
 
   // Simulador WhatsApp
   const [msgWhats, setMsgWhats] = useState('');
@@ -792,11 +796,24 @@ export default function App() {
   const adicionarContaFixa = async (e) => {
     e.preventDefault();
     if (!fixaNome || !fixaValor || !fixaDia || !user) return;
+    const recorrencia = fixaTipo === 'RECEITA' && fixaRecorrencia === 'CREDITO' ? 'LEMBRETE' : fixaRecorrencia;
+    const precisaConta = recorrencia === 'DEBITO_AUTOMATICO' || recorrencia === 'CREDITO';
+    const conta = precisaConta
+      ? (fixaConta || (recorrencia === 'CREDITO' ? cartoes[0]?.nome : bancos[0]?.nome) || '')
+      : '';
+    if (precisaConta && !conta) {
+      return alert(recorrencia === 'CREDITO' ? 'Cadastre um cartão antes de usar a cobrança no cartão.' : 'Cadastre uma conta bancária antes de usar o débito automático.');
+    }
     const nova = {
       id: String(Date.now()),
       nome: fixaNome.trim(),
       valorPadrao: parseFloat(fixaValor),
-      diaVencimento: Number(fixaDia)
+      diaVencimento: Number(fixaDia),
+      tipo: fixaTipo,
+      recorrencia,
+      conta,
+      categoria: fixaCategoria || (fixaTipo === 'RECEITA' ? 'Receita' : 'Contas'),
+      subcategoria: 'Geral'
     };
     const salvouFixa = await tentarSalvar(() =>
       atualizarListaDoUsuario(user.uid, 'contas_fixas', (lista) => [...lista, nova])
@@ -805,6 +822,17 @@ export default function App() {
     setFixaNome('');
     setFixaValor('');
     setFixaDia('');
+  };
+
+  // Texto curto de como a conta fixa é lançada (mostrado na lista)
+  const descreverRecorrencia = (cf) => {
+    const receita = cf.tipo === 'RECEITA';
+    switch (cf.recorrencia) {
+      case 'A_PAGAR': return receita ? 'Lança "a receber" no início do mês' : 'Lança "a pagar" no início do mês';
+      case 'DEBITO_AUTOMATICO': return receita ? `Cai sozinho no ${cf.conta} no dia` : `Débito automático no ${cf.conta}`;
+      case 'CREDITO': return `Cobrado no cartão ${cf.conta}`;
+      default: return 'Só lembrete (não lança)';
+    }
   };
 
   const excluirContaFixa = (id) =>
@@ -822,11 +850,11 @@ export default function App() {
     await addDoc(collection(db, 'users', user.uid, 'transacoes'), {
       descricao: conta.nome,
       valor: Number(conta.valorPadrao || 0),
-      tipo: 'DESPESA',
+      tipo: conta.tipo === 'RECEITA' ? 'RECEITA' : 'DESPESA',
       metodo: 'PIX',
-      banco_nome: bancos[0]?.nome || 'Itaú',
-      categoria: 'Contas',
-      subcategoria: 'Geral',
+      banco_nome: (conta.recorrencia === 'DEBITO_AUTOMATICO' && conta.conta) || bancos[0]?.nome || 'Itaú',
+      categoria: conta.categoria || (conta.tipo === 'RECEITA' ? 'Receita' : 'Contas'),
+      subcategoria: conta.subcategoria || 'Geral',
       pago: true,
       data_vencimento: `${filtroMesAno}-${diaStr}`,
       anoMes: filtroMesAno,
@@ -3047,29 +3075,64 @@ export default function App() {
               <div className="bg-slate-900/60 backdrop-blur-xl border border-slate-800/80 p-5 rounded-2xl space-y-4 shadow-xl">
                 <div>
                   <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
-                    <BellRing className="w-4 h-4 text-emerald-400" /> Lembretes Fixos Mensais no WhatsApp
+                    <BellRing className="w-4 h-4 text-emerald-400" /> Contas Fixas e Lançamentos Recorrentes
                   </h3>
+                  <p className="text-[11px] text-slate-400 mt-1">Lembrete no WhatsApp antes do vencimento e, se quiser, lançamento automático todo mês.</p>
                 </div>
                 <form onSubmit={adicionarContaFixa} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                  <input type="text" placeholder="Nome (ex: Energia)" value={fixaNome} onChange={e => setFixaNome(e.target.value)} className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
-                  <input type="number" placeholder="Valor Padrão (R$)" value={fixaValor} onChange={e => setFixaValor(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
-                  <input type="number" min="1" max="31" placeholder="Dia Venc. (ex: 15)" value={fixaDia} onChange={e => setFixaDia(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
-                  <button type="submit" className="sm:col-span-4 bg-slate-800 hover:bg-slate-700 text-emerald-400 py-2.5 rounded-xl font-semibold text-xs transition">+ Adicionar Lembrete Fixo Mensal</button>
+                  <input type="text" placeholder="Nome (ex: Aluguel, Salário, Netflix)" value={fixaNome} onChange={e => setFixaNome(e.target.value)} className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                  <input type="number" step="0.01" placeholder="Valor (R$)" value={fixaValor} onChange={e => setFixaValor(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                  <input type="number" min="1" max="31" placeholder="Dia (ex: 15)" value={fixaDia} onChange={e => setFixaDia(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+
+                  <select value={fixaTipo} onChange={e => { setFixaTipo(e.target.value); setFixaCategoria(e.target.value === 'RECEITA' ? 'Receita' : 'Contas'); if (e.target.value === 'RECEITA' && fixaRecorrencia === 'CREDITO') setFixaRecorrencia('LEMBRETE'); }} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                    <option value="DESPESA">Despesa</option>
+                    <option value="RECEITA">Receita</option>
+                  </select>
+                  <select value={fixaRecorrencia} onChange={e => { setFixaRecorrencia(e.target.value); setFixaConta(''); }} className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                    <option value="LEMBRETE">Só lembrar (não lançar sozinho)</option>
+                    <option value="A_PAGAR">{fixaTipo === 'RECEITA' ? 'Lançar "a receber" no início do mês' : 'Lançar "a pagar" no início do mês'}</option>
+                    <option value="DEBITO_AUTOMATICO">{fixaTipo === 'RECEITA' ? 'Lançar como recebido no dia (cai na conta)' : 'Débito automático: lançar como pago no dia'}</option>
+                    {fixaTipo === 'DESPESA' && <option value="CREDITO">Cobrança no cartão: lançar na fatura no dia</option>}
+                  </select>
+                  <select value={fixaCategoria} onChange={e => setFixaCategoria(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                    {categorias.map(c => <option key={c} value={c}>{c}</option>)}
+                  </select>
+
+                  {fixaRecorrencia === 'DEBITO_AUTOMATICO' && (
+                    <select value={fixaConta || bancos[0]?.nome || ''} onChange={e => setFixaConta(e.target.value)} className="sm:col-span-4 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                      {bancos.length === 0 && <option value="">Cadastre uma conta bancária primeiro</option>}
+                      {bancos.map(b => <option key={b.id} value={b.nome}>{fixaTipo === 'RECEITA' ? 'Cai na conta: ' : 'Debitar da conta: '}{b.nome}</option>)}
+                    </select>
+                  )}
+                  {fixaRecorrencia === 'CREDITO' && (
+                    <select value={fixaConta || cartoes[0]?.nome || ''} onChange={e => setFixaConta(e.target.value)} className="sm:col-span-4 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                      {cartoes.length === 0 && <option value="">Cadastre um cartão primeiro</option>}
+                      {cartoes.map(c => <option key={c.id} value={c.nome}>Cobrar no cartão: {c.nome}</option>)}
+                    </select>
+                  )}
+                  <button type="submit" className="sm:col-span-4 bg-slate-800 hover:bg-slate-700 text-emerald-400 py-2.5 rounded-xl font-semibold text-xs transition">+ Adicionar Conta Fixa</button>
                 </form>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {contasFixas.map(cf => {
-                    const jaPaga = transacoesFiltradas.some(
-                      t => (t.conta_fixa_id === cf.id || t.descricao?.toLowerCase().includes(cf.nome.toLowerCase())) && t.pago !== false
+                    const doMes = transacoesFiltradas.filter(
+                      t => t.conta_fixa_id === cf.id || t.descricao?.toLowerCase().includes(cf.nome.toLowerCase())
                     );
+                    const jaPaga = doMes.some(t => t.pago !== false);
+                    // Lançada automaticamente "a pagar": a baixa marca ESSE lançamento como pago (não cria outro)
+                    const emAberto = doMes.find(t => t.pago === false);
+                    const receita = cf.tipo === 'RECEITA';
                     return (
-                      <div key={cf.id} className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between">
-                        <div>
-                          <p className="text-xs font-bold text-slate-200">{cf.nome}</p>
+                      <div key={cf.id} className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-200">{cf.nome} {receita && <span className="text-[10px] font-semibold text-emerald-400">• receita</span>}</p>
                           <p className="text-[11px] text-slate-400">Todo dia {cf.diaVencimento} • R$ {Number(cf.valorPadrao).toFixed(2)}</p>
+                          <p className={`text-[10px] mt-0.5 ${cf.recorrencia && cf.recorrencia !== 'LEMBRETE' ? 'text-emerald-400' : 'text-slate-500'}`}>🔁 {descreverRecorrencia(cf)}</p>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 shrink-0">
                           {jaPaga ? (
-                            <span className="text-[11px] text-emerald-400 font-semibold bg-emerald-500/10 px-2.5 py-1 rounded-lg">Pago no mês</span>
+                            <span className="text-[11px] text-emerald-400 font-semibold bg-emerald-500/10 px-2.5 py-1 rounded-lg">{receita ? 'Recebido no mês' : 'Pago no mês'}</span>
+                          ) : emAberto ? (
+                            <button onClick={() => clicarDarBaixaConta(emAberto)} className="text-[11px] bg-amber-500 text-slate-950 font-semibold px-2.5 py-1 rounded-lg">Dar Baixa</button>
                           ) : (
                             <button onClick={() => pagarContaFixaRapido(cf)} className="text-[11px] bg-amber-500 text-slate-950 font-semibold px-2.5 py-1 rounded-lg">Dar Baixa</button>
                           )}

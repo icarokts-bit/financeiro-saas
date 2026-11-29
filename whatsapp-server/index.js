@@ -997,8 +997,14 @@ function montarLembretesDeVencimento({ janelas, contasFixas, cartoes, transacoes
     // (se já foi lançada como agendada, ela aparece logo abaixo pela data do agendamento; se já foi paga, some)
     for (const cf of contasFixas) {
       if (!venceNaData(data, cf.diaVencimento)) continue;
+      if (cf.recorrencia === 'CREDITO') continue; // cobrada no cartão: já aparece na fatura
       const jaLancada = doMes.some(t => t.conta_fixa_id === cf.id || semAcento(t.descricao).includes(semAcento(cf.nome)));
-      if (!jaLancada) itens.push(`• ${cf.nome} (conta fixa) — *${brl(cf.valorPadrao)}*`);
+      if (jaLancada) continue;
+      const receita = cf.tipo === 'RECEITA';
+      const etiqueta = cf.recorrencia === 'DEBITO_AUTOMATICO'
+        ? (receita ? 'cai na conta' : 'débito automático')
+        : (receita ? 'a receber' : 'conta fixa');
+      itens.push(`• ${cf.nome} (${etiqueta}) — *${brl(cf.valorPadrao)}*`);
     }
 
     // Contas agendadas ainda em aberto que vencem nessa data
@@ -1266,6 +1272,149 @@ async function verificarResumoSemanal() {
 }
 
 setInterval(() => verificarResumoSemanal(), 30 * 60 * 1000);
+
+// ============================================================================
+// 3c. LANÇAMENTOS RECORRENTES AUTOMÁTICOS (contas fixas com "recorrencia" definida no site)
+//   A_PAGAR           -> no início do mês cria o lançamento EM ABERTO (a pagar / a receber)
+//   DEBITO_AUTOMATICO -> no dia do vencimento lança como PAGO no banco escolhido (ou recebido, se receita)
+//   CREDITO           -> no dia do vencimento lança no CARTÃO escolhido (entra na fatura)
+//   LEMBRETE (ou sem o campo) -> só lembra, não lança nada (comportamento antigo)
+// ============================================================================
+const RECORRENCIA_HORA = 6; // roda a partir das 6h (Brasília), uma vez por dia
+let ultimoDiaRecorrencias = null;
+
+// Data do vencimento no mês (dia 31 em mês curto vira o último dia)
+const dataNoMesIso = (anoMes, dia) => {
+  const [a, m] = anoMes.split('-').map(Number);
+  const ultimo = new Date(Date.UTC(a, m, 0)).getUTCDate();
+  return `${anoMes}-${String(Math.min(Number(dia) || 1, ultimo)).padStart(2, '0')}`;
+};
+
+// Decide o que fazer com uma conta fixa recorrente hoje: 'lancar', 'esperar' (ainda não é o dia)
+// ou 'pular_mes' (ativada depois do vencimento deste mês: começa no próximo, para não duplicar algo já pago)
+function decidirRecorrencia(cf, hojeIso, jaLancadaNoMes, primeiraVez) {
+  const mes = hojeIso.slice(0, 7);
+  if (jaLancadaNoMes) return 'nada';
+  const vencimento = dataNoMesIso(mes, cf.diaVencimento);
+  if (primeiraVez && hojeIso > vencimento) return 'pular_mes';
+  if (cf.recorrencia === 'A_PAGAR') return 'lancar';
+  return hojeIso >= vencimento ? 'lancar' : 'esperar';
+}
+
+// Monta o lançamento do mês para a conta fixa (sem gravar)
+function montarLancamentoRecorrente(cf, mes, cartoes) {
+  const tipo = cf.tipo === 'RECEITA' ? 'RECEITA' : 'DESPESA';
+  const vencimento = dataNoMesIso(mes, cf.diaVencimento);
+  const base = {
+    descricao: cf.nome,
+    valor: Number(cf.valorPadrao || 0),
+    tipo,
+    categoria: cf.categoria || (tipo === 'RECEITA' ? 'Receita' : 'Contas'),
+    subcategoria: cf.subcategoria || 'Geral',
+    conta_fixa_id: cf.id,
+    recorrencia_mes: mes,
+    origem: 'RECORRENCIA',
+    mensagem_original: `Lançamento automático: ${cf.nome}`
+  };
+
+  if (cf.recorrencia === 'A_PAGAR') {
+    return { ...base, metodo: 'BOLETO / AGENDADO', pago: false, data_vencimento: vencimento, anoMes: mes };
+  }
+  if (cf.recorrencia === 'DEBITO_AUTOMATICO') {
+    return {
+      ...base,
+      metodo: tipo === 'RECEITA' ? 'PIX' : 'DEBITO',
+      banco_nome: cf.conta || null,
+      pago: true,
+      data_vencimento: vencimento,
+      data_pagamento: vencimento,
+      anoMes: mes
+    };
+  }
+  if (cf.recorrencia === 'CREDITO' && tipo === 'DESPESA') {
+    const cartao = cartoes.find(c => semAcento(c.nome) === semAcento(cf.conta || ''));
+    if (!cartao) return null; // cartão foi apagado: não lança
+    const fatura = calcularDataFaturaCartao(vencimento, cartao.diaFechamento || 5, cartao.diaVencimento || 12, 1);
+    return {
+      ...base,
+      metodo: 'CREDITO',
+      cartao_nome: cartao.nome,
+      pago: true,
+      fatura_paga: false,
+      parcela_atual: 1,
+      parcelas_total: 1,
+      data_compra: vencimento,
+      data_vencimento: fatura.dataVencimento,
+      anoMes: fatura.anoMes
+    };
+  }
+  return null;
+}
+
+async function processarRecorrencias() {
+  try {
+    const brTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    if (brTime.getUTCHours() < RECORRENCIA_HORA) return;
+    const hojeIso = brTime.toISOString().slice(0, 10);
+    if (ultimoDiaRecorrencias === hojeIso) return;
+    const mes = hojeIso.slice(0, 7);
+    let criados = 0;
+
+    const usuarios = await db.collection('users').get();
+    for (const userDoc of usuarios.docs) {
+      try {
+        const dados = userDoc.data();
+        if (!temAcessoAtivo(dados)) continue;
+        const fixas = (dados.contas_fixas || []).filter(cf => cf?.id && cf.recorrencia && cf.recorrencia !== 'LEMBRETE');
+        if (fixas.length === 0) continue;
+
+        const lancadas = dados.recorrencias_lancadas || {};
+        const marcar = {};
+        for (const cf of fixas) {
+          const acao = decidirRecorrencia(cf, hojeIso, lancadas[cf.id] === mes, !lancadas[cf.id]);
+          if (acao === 'nada' || acao === 'esperar') continue;
+          if (acao === 'pular_mes') { marcar[cf.id] = mes; continue; }
+
+          // Já existe lançamento dessa conta fixa neste mês (ex.: baixa feita à mão pelo site)? Então não duplica.
+          const existentes = await userDoc.ref.collection('transacoes').where('conta_fixa_id', '==', cf.id).get();
+          const jaExiste = existentes.docs.some(d => {
+            const t = d.data();
+            return t.recorrencia_mes === mes || (!t.recorrencia_mes && t.anoMes === mes);
+          });
+
+          const lancamento = jaExiste ? null : montarLancamentoRecorrente(cf, mes, dados.cartoes || []);
+          if (lancamento && lancamento.valor > 0) {
+            try {
+              // ID fixo por conta/mês: mesmo que a rotina rode duas vezes, o lançamento é criado uma vez só
+              await userDoc.ref.collection('transacoes').doc(`rec_${cf.id}_${mes}`).create({
+                ...lancamento,
+                criadoEm: admin.firestore.FieldValue.serverTimestamp()
+              });
+              criados += 1;
+            } catch (e) {
+              if (e.code !== 6) throw e; // 6 = já existe
+            }
+          }
+          marcar[cf.id] = mes;
+        }
+
+        // Guarda o mês já lançado de cada conta: se a pessoa apagar o lançamento, ele não volta sozinho
+        if (Object.keys(marcar).length > 0) {
+          await userDoc.ref.set({ recorrencias_lancadas: marcar }, { merge: true });
+        }
+      } catch (e) {
+        console.error(`Erro nos lançamentos recorrentes de ${userDoc.id}:`, e);
+      }
+    }
+    ultimoDiaRecorrencias = hojeIso;
+    if (criados > 0) console.log(`🔁 Lançamentos recorrentes criados hoje: ${criados}`);
+  } catch (e) {
+    console.error('Erro na rotina de lançamentos recorrentes:', e);
+  }
+}
+
+setInterval(() => processarRecorrencias(), 30 * 60 * 1000);
+setTimeout(() => processarRecorrencias(), 60 * 1000); // e logo depois de o servidor subir
 
 // ============================================================================
 // 4. EXTRAÇÃO INTELIGENTE DE DADOS

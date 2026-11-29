@@ -21,7 +21,8 @@ service cloud.firestore {
         'whatsapp_erro',
         'whatsapp_jid',
         'ultimo_alerta_data',
-        'ultimo_resumo_semanal'
+        'ultimo_resumo_semanal',
+        'recorrencias_lancadas'
       ];
     }
 
