@@ -1414,6 +1414,138 @@ async function processarRecorrencias() {
 }
 
 setInterval(() => processarRecorrencias(), 30 * 60 * 1000);
+
+// ============================================================================
+// 3d. PERGUNTAS PELO WHATSAPP: gastos por categoria, saldos dos bancos, faturas e limites
+// (mesmas contas do painel do site)
+// ============================================================================
+const brlTexto = (v) => `R$ ${Number(v || 0).toFixed(2)}`;
+const nomeDoMes = (anoMes) => {
+  const nomes = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+  const [a, m] = anoMes.split('-').map(Number);
+  return `${nomes[m - 1]}/${a}`;
+};
+const mesAnterior = (anoMes) => {
+  const [a, m] = anoMes.split('-').map(Number);
+  return new Date(Date.UTC(a, m - 2, 1)).toISOString().slice(0, 7);
+};
+
+// Despesa que conta como gasto no mês (igual aos "Limites por Categoria" do site)
+const ehGastoDoMes = (t) =>
+  t.tipo === 'DESPESA' && t.pago !== false &&
+  t.metodo !== 'TRANSFERENCIA' && t.metodo !== 'PAGAMENTO_FATURA' &&
+  !(t.metodo === 'CREDITO' && Number(t.valor) < 0);
+
+// Palavras que sobram da pergunta e não identificam o que se quer ("quanto gastei COM O mercado ESSE MÊS")
+const PALAVRAS_DA_PERGUNTA = new Set([
+  'quanto', 'quantos', 'gastei', 'gasto', 'gastos', 'gastamos', 'paguei', 'com', 'em', 'no', 'na', 'nos', 'nas', 'de', 'do', 'da', 'dos', 'das',
+  'o', 'a', 'os', 'as', 'esse', 'este', 'essa', 'esta', 'neste', 'nesse', 'nessa', 'nesta', 'mes', 'passado', 'ultimo', 'total',
+  'meu', 'meus', 'minha', 'minhas', 'ja', 'ate', 'agora', 'hoje', 'foi', 'qual', 'e'
+]);
+
+// "quanto gastei com mercado?" -> termo "mercado"; "quanto gastei esse mês?" -> termo vazio (visão geral)
+const extrairTermoDeGasto = (txtLimpo) =>
+  semAcento(txtLimpo).replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(p => p && !PALAVRAS_DA_PERGUNTA.has(p)).join(' ');
+
+function responderGastos({ txtLimpo, transacoes, anoMes }) {
+  const termo = extrairTermoDeGasto(txtLimpo);
+  const gastos = transacoes.filter(t => t.anoMes === anoMes && ehGastoDoMes(t));
+  const total = gastos.reduce((a, t) => a + Number(t.valor || 0), 0);
+
+  if (!termo) {
+    // Visão geral: total do mês e as 5 categorias com mais gasto
+    if (gastos.length === 0) return `📊 Nenhum gasto lançado em ${nomeDoMes(anoMes)}.`;
+    const porCat = {};
+    gastos.forEach(t => { porCat[t.categoria || 'Outros'] = (porCat[t.categoria || 'Outros'] || 0) + Number(t.valor || 0); });
+    const top = Object.entries(porCat).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    return `📊 *Gastos de ${nomeDoMes(anoMes)}*: *${brlTexto(total)}*\n\n` +
+      top.map(([c, v]) => `• ${c} — ${brlTexto(v)} (${Math.round((v / total) * 100)}%)`).join('\n') +
+      `\n\n_Pergunte por uma categoria: "quanto gastei com mercado?"_`;
+  }
+
+  // Procura o termo na categoria, na subcategoria ou na descrição
+  const bate = (t) => [t.categoria, t.subcategoria, t.descricao].some(campo => semAcento(campo || '').includes(termo));
+  const achados = gastos.filter(bate);
+  if (achados.length === 0) {
+    return `📊 Não encontrei gastos com "${termo}" em ${nomeDoMes(anoMes)}.\n_Tente o nome de uma categoria (ex: mercado, transporte, lazer) ou parte da descrição._`;
+  }
+  const soma = achados.reduce((a, t) => a + Number(t.valor || 0), 0);
+  const ultimos = [...achados]
+    .sort((a, b) => String(b.data_compra || b.data_vencimento || '').localeCompare(String(a.data_compra || a.data_vencimento || '')))
+    .slice(0, 5)
+    .map(t => `• ${t.descricao} — ${brlTexto(t.valor)}${t.data_compra || t.data_vencimento ? ` (${formatarDataBR(t.data_compra || t.data_vencimento)})` : ''}`);
+  return `📊 *Gastos com "${termo}" em ${nomeDoMes(anoMes)}*: *${brlTexto(soma)}*\n` +
+    `${achados.length} lançamento(s) • ${Math.round((soma / (total || 1)) * 100)}% dos gastos do mês\n\n` +
+    ultimos.join('\n') + (achados.length > 5 ? `\n_...e mais ${achados.length - 5}_` : '');
+}
+
+// Saldo de cada banco: saldo inicial + entradas - saídas (fora o crédito), igual ao site.
+// Lançamento sem banco cai no primeiro banco da lista.
+function calcularSaldosBancos(bancos, transacoes) {
+  return bancos.map((b, idx) => {
+    const doBanco = (t) => semAcento(t.banco_nome || '') === semAcento(b.nome) || (!t.banco_nome && idx === 0);
+    const entradas = transacoes.filter(t => t.tipo === 'RECEITA' && t.pago !== false && doBanco(t)).reduce((a, t) => a + Number(t.valor || 0), 0);
+    const saidas = transacoes.filter(t => t.tipo === 'DESPESA' && t.pago !== false && t.metodo !== 'CREDITO' && doBanco(t)).reduce((a, t) => a + Number(t.valor || 0), 0);
+    return { nome: b.nome, saldo: Number(b.saldoInicial || 0) + entradas - saidas };
+  });
+}
+
+function responderSaldos({ txtLimpo, bancos, transacoes }) {
+  if (bancos.length === 0) return '🏦 Você ainda não cadastrou contas bancárias. Cadastre no site em "Cadastro Bancos/Cartões".';
+  const saldos = calcularSaldosBancos(bancos, transacoes);
+  const alvo = acharPorNome(txtLimpo, bancos, true).item;
+  const linha = (s) => `${s.saldo < 0 ? '🚨' : '•'} ${s.nome}: *${brlTexto(s.saldo)}*${s.saldo < 0 ? ' (negativo)' : ''}`;
+  if (alvo) {
+    return `🏦 *Saldo ${alvo.nome}*\n${linha(saldos.find(s => s.nome === alvo.nome))}`;
+  }
+  const total = saldos.reduce((a, s) => a + s.saldo, 0);
+  return `🏦 *Saldos das contas*\n${saldos.map(linha).join('\n')}\n\n💰 Total: *${brlTexto(total)}*`;
+}
+
+// Fatura do mês (em aberto) e limite disponível de cada cartão, igual à aba "Cartões de Crédito" do site
+function responderFaturas({ txtLimpo, cartoes, transacoes, anoMesAtual }) {
+  if (cartoes.length === 0) return '💳 Você ainda não cadastrou cartões. Cadastre no site em "Cadastro Bancos/Cartões".';
+  const doCartao = (t, c) => t.tipo === 'DESPESA' && t.metodo === 'CREDITO' && semAcento(t.cartao_nome || '') === semAcento(c.nome);
+  const resumo = cartoes.map(c => {
+    const fatura = transacoes.filter(t => t.anoMes === anoMesAtual && doCartao(t, c) && !t.fatura_paga).reduce((a, t) => a + Number(t.valor || 0), 0);
+    const comprometido = transacoes.filter(t => (t.anoMes || '') >= anoMesAtual && doCartao(t, c) && !t.fatura_paga).reduce((a, t) => a + Number(t.valor || 0), 0);
+    const limite = Number(c.limite || 0);
+    return { c, fatura: Math.max(fatura, 0), comprometido, limite, disponivel: limite - comprometido };
+  });
+  const bloco = ({ c, fatura, comprometido, limite, disponivel }) => {
+    const venc = formatarDataBR(dataNoMesIso(anoMesAtual, c.diaVencimento || 10));
+    const linhas = [`💳 *${c.nome}*`, `Fatura de ${nomeDoMes(anoMesAtual)}: *${brlTexto(fatura)}*${fatura > 0 ? ` (vence ${venc})` : ' ✅'}`];
+    if (limite > 0) {
+      const pct = Math.round((comprometido / limite) * 100);
+      linhas.push(`${pct >= 100 ? '🚨' : pct >= 80 ? '⚠️' : '•'} Limite disponível: *${brlTexto(disponivel)}* de ${brlTexto(limite)} (${pct}% usado)`);
+    }
+    return linhas.join('\n');
+  };
+  const alvo = acharCartaoNoTexto(txtLimpo, cartoes, true).cartao;
+  if (alvo) return bloco(resumo.find(r => r.c.nome === alvo.nome));
+  const totalFaturas = resumo.reduce((a, r) => a + r.fatura, 0);
+  return `${resumo.map(bloco).join('\n\n')}\n\n💰 Total das faturas de ${nomeDoMes(anoMesAtual)}: *${brlTexto(totalFaturas)}*`;
+}
+
+const TEXTO_AJUDA =
+  '🤖 *O que você pode me mandar*\n\n' +
+  '*Lançar*\n' +
+  '• gastei 50 no mercado no débito\n' +
+  '• uber 25 pix nubank\n' +
+  '• tv 3000 em 10x no cartão\n' +
+  '• recebi 6500 salário\n' +
+  '• luz 180 vence dia 15\n' +
+  '• transferi 500 do itaú para o nubank\n\n' +
+  '*Perguntar*\n' +
+  '• quanto gastei com mercado?\n' +
+  '• quanto gastei esse mês? / mês passado\n' +
+  '• saldo / saldo do nubank\n' +
+  '• fatura / fatura do c6 / limite\n' +
+  '• resumo da semana\n' +
+  '• contas a vencer\n\n' +
+  '*Corrigir*\n' +
+  '• paguei a luz no pix (dar baixa)\n' +
+  '• desfazer (apaga o último lançamento)';
 setTimeout(() => processarRecorrencias(), 60 * 1000); // e logo depois de o servidor subir
 
 // ============================================================================
@@ -2153,11 +2285,52 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       return;
     }
 
-    const isPergunta = /\?|quanto|qual|resumo|saldo|saldos|fatura|limite/i.test(txtLimpo) && !/gastei|comprei|paguei|recebi|vence/i.test(txtLimpo);
+    // ===== Perguntas específicas (só quando não há número: com número é lançamento) =====
+    // Número SOLTO ("25", "3000") indica lançamento; número grudado num nome ("c6", "99pop") não
+    const semNumero = !/(^|[\s$])\d+([.,]\d+)?(?![a-z0-9])/.test(txtLimpo);
+
+    if (/^(ajuda|help|comandos|menu|o que voce faz|oi|ola)\??$/i.test(txtLimpo)) {
+      await enviarMensagemSegura(sock, remoteJid, { text: TEXTO_AJUDA });
+      return;
+    }
+
+    if (semNumero && /\bsaldos?\b/i.test(txtLimpo)) {
+      // Saldo precisa do histórico todo (saldo inicial + tudo o que entrou e saiu): só lê tudo quando a pessoa pede
+      const snapTudo = await db.collection('users').doc(userId).collection('transacoes').get();
+      await enviarMensagemSegura(sock, remoteJid, {
+        text: responderSaldos({ txtLimpo, bancos: userData.bancos || [], transacoes: snapTudo.docs.map(d => d.data()) })
+      });
+      return;
+    }
+
+    if (semNumero && /\b(faturas?|limites?|cartao|cartoes)\b/i.test(txtLimpo)) {
+      // Fatura do mês + compras futuras (parcelas) para o limite comprometido
+      const snapCartao = await db.collection('users').doc(userId).collection('transacoes').where('anoMes', '>=', anoMesAtual).get();
+      await enviarMensagemSegura(sock, remoteJid, {
+        text: responderFaturas({ txtLimpo, cartoes, transacoes: snapCartao.docs.map(d => d.data()), anoMesAtual })
+      });
+      return;
+    }
+
+    if (semNumero && /\b(quanto|gastei|gastos?)\b/i.test(txtLimpo) && !/\b(recebi|ganhei|entrou|entradas?)\b/i.test(txtLimpo)) {
+      const passado = /\bmes passado\b|\bultimo mes\b/i.test(txtLimpo);
+      const anoMesConsulta = passado ? mesAnterior(anoMesAtual) : anoMesAtual;
+      const transConsulta = passado
+        ? (await db.collection('users').doc(userId).collection('transacoes').where('anoMes', '==', anoMesConsulta).get()).docs.map(d => d.data())
+        : transacoesFiltradas;
+      await enviarMensagemSegura(sock, remoteJid, {
+        text: responderGastos({ txtLimpo, transacoes: transConsulta, anoMes: anoMesConsulta })
+      });
+      return;
+    }
+
+    // Sem valor na frase, "quanto recebi esse mês?" também é pergunta (cai no resumo do mês)
+    const isPergunta = /\?|quanto|qual|resumo|saldo|saldos|fatura|limite/i.test(txtLimpo) &&
+      (semNumero || !/gastei|comprei|paguei|recebi|vence/i.test(txtLimpo));
     if (isPergunta) {
       const transMes = transacoesFiltradas;
-      const rec = transMes.filter(t => t.tipo === 'RECEITA' && t.pago !== false).reduce((a, b) => a + Number(b.valor || 0), 0);
-      const desp = transMes.filter(t => t.tipo === 'DESPESA' && t.pago !== false && t.metodo !== 'PAGAMENTO_FATURA').reduce((a, b) => a + Number(b.valor || 0), 0);
+      const rec = transMes.filter(t => t.tipo === 'RECEITA' && t.pago !== false && t.metodo !== 'TRANSFERENCIA').reduce((a, b) => a + Number(b.valor || 0), 0);
+      const desp = transMes.filter(ehGastoDoMes).reduce((a, b) => a + Number(b.valor || 0), 0);
       const resultadoFinal = rec - desp;
       await enviarMensagemSegura(sock, remoteJid, { 
         text: `📊 *Resumo FinZap (${anoMesAtual})*\n🟢 Receitas: R$ ${rec.toFixed(2)}\n🔴 Despesas: R$ ${desp.toFixed(2)}\n💰 *Resultado: R$ ${resultadoFinal.toFixed(2)}*` 
