@@ -398,6 +398,13 @@ const ASAAS_API_KEY = process.env.ASAAS_API_KEY;
 // CONTAS: TESTE GRÁTIS, ASSINATURA E PAINEL MASTER (tudo definido NO SERVIDOR)
 // ============================================================================
 const MASTER_EMAIL = (process.env.MASTER_EMAIL || 'icaro.kts@gmail.com').toLowerCase();
+// Mais seguro que o e-mail: o UID da conta master no Firebase (Authentication → Usuários → "UID do usuário").
+// Com MASTER_UID definido, só essa conta é master, mesmo que outra conta apareça com o mesmo e-mail.
+const MASTER_UID = (process.env.MASTER_UID || '').trim();
+const ehContaMaster = (req) => {
+  if (MASTER_UID) return req.uid === MASTER_UID;
+  return !!req.userEmail && req.userEmail.toLowerCase() === MASTER_EMAIL;
+};
 const DIAS_TESTE = Number(process.env.DIAS_TESTE || 14);
 const UM_DIA_MS = 24 * 60 * 60 * 1000;
 
@@ -425,7 +432,7 @@ app.post('/conta/iniciar', autenticarUsuario, limiteConta, async (req, res) => {
 
     if (dados.acesso_ate) return res.json({ ok: true, criada: false });
 
-    const ehMaster = !!req.userEmail && req.userEmail.toLowerCase() === MASTER_EMAIL;
+    const ehMaster = ehContaMaster(req);
     let status = 'TESTE';
     let acessoAte = new Date(Date.now() + DIAS_TESTE * UM_DIA_MS);
 
@@ -458,7 +465,7 @@ app.post('/conta/iniciar', autenticarUsuario, limiteConta, async (req, res) => {
 
 // Lista de clientes para o painel master: só o servidor lê todos os usuários e só devolve dados de conta
 app.post('/admin/clientes', autenticarUsuario, limiteAdmin, async (req, res) => {
-  if (!req.userEmail || req.userEmail.toLowerCase() !== MASTER_EMAIL) {
+  if (!ehContaMaster(req)) {
     return res.status(403).json({ error: 'Acesso negado.' });
   }
   try {
@@ -1904,6 +1911,7 @@ app.listen(PORT, () => {
   console.log(`🚀 Servidor rodando na porta ${PORT} | Auth Dir: ${AUTH_BASE_DIR} | build ${BUILD_ID}`);
   if (!process.env.ASAAS_WEBHOOK_TOKEN) console.warn('⚠️ ASAAS_WEBHOOK_TOKEN não definido: o webhook do Asaas será recusado.');
   if (!process.env.ASAAS_API_KEY) console.warn('⚠️ ASAAS_API_KEY não definido: cobranças ficam indisponíveis.');
+  if (!MASTER_UID) console.warn('⚠️ MASTER_UID não definido: a conta master é reconhecida só pelo e-mail. Defina o UID da sua conta para mais segurança.');
   if (!process.env.RAILWAY_VOLUME_MOUNT_PATH) {
     console.warn('⚠️ RAILWAY_VOLUME_MOUNT_PATH não definido: as sessões do WhatsApp ficam numa pasta temporária e SOMEM a cada deploy/reinício (todos precisarão ler o QR de novo). Crie um Volume no Railway.');
   }
