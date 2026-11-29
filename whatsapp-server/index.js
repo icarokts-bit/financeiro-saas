@@ -951,16 +951,87 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 // ============================================================================
 // 3. ALERTA AUTOMÁTICO NO WHATSAPP
 // ============================================================================
+// Dias avisados no lembrete diário: o que vence hoje, amanhã e daqui a 3 dias
+const DIAS_DE_ANTECEDENCIA = [
+  { dias: 0, rotulo: 'Hoje' },
+  { dias: 1, rotulo: 'Amanhã' },
+  { dias: 3, rotulo: 'Em 3 dias' }
+];
+
+// Datas (AAAA-MM-DD) de cada janela, a partir de "hoje" no horário de Brasília
+const janelasDeLembrete = (brTime) => DIAS_DE_ANTECEDENCIA.map(({ dias, rotulo }) => ({
+  rotulo,
+  data: new Date(Date.UTC(brTime.getUTCFullYear(), brTime.getUTCMonth(), brTime.getUTCDate() + dias)).toISOString().slice(0, 10)
+}));
+
+// Dia de vencimento "dia X" aplicado ao mês da data: dia 31 em fevereiro vence no último dia (28/29)
+const venceNaData = (dataIso, diaVencimento) => {
+  const dia = Number(diaVencimento);
+  if (!dia) return false;
+  const [ano, mes, diaData] = dataIso.split('-').map(Number);
+  const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
+  return Math.min(dia, ultimoDia) === diaData;
+};
+
+// Lançamentos dos meses indicados (uma consulta só, sem ler o histórico inteiro)
+async function buscarTransacoesDosMeses(userId, meses) {
+  const unicos = [...new Set(meses)];
+  const snap = await db.collection('users').doc(userId).collection('transacoes')
+    .where('anoMes', 'in', unicos)
+    .get();
+  return snap.docs.map(d => d.data());
+}
+
+// Monta um bloco de texto por dia que tem algo vencendo: contas fixas ainda não lançadas,
+// contas agendadas em aberto e faturas de cartão com saldo
+function montarLembretesDeVencimento({ janelas, contasFixas, cartoes, transacoes }) {
+  const brl = (v) => `R$ ${Number(v || 0).toFixed(2)}`;
+  const blocos = [];
+
+  for (const { rotulo, data } of janelas) {
+    const anoMes = data.slice(0, 7);
+    const doMes = transacoes.filter(t => t.anoMes === anoMes);
+    const itens = [];
+
+    // Conta fixa: só avisa se ainda não houver lançamento dela no mês
+    // (se já foi lançada como agendada, ela aparece logo abaixo pela data do agendamento; se já foi paga, some)
+    for (const cf of contasFixas) {
+      if (!venceNaData(data, cf.diaVencimento)) continue;
+      const jaLancada = doMes.some(t => t.conta_fixa_id === cf.id || semAcento(t.descricao).includes(semAcento(cf.nome)));
+      if (!jaLancada) itens.push(`• ${cf.nome} (conta fixa) — *${brl(cf.valorPadrao)}*`);
+    }
+
+    // Contas agendadas ainda em aberto que vencem nessa data
+    for (const ag of doMes.filter(t => t.pago === false && t.data_vencimento === data)) {
+      itens.push(`• ${ag.descricao} (${ag.tipo === 'RECEITA' ? 'a receber' : 'a pagar'}) — *${brl(ag.valor)}*`);
+    }
+
+    // Fatura do cartão que vence nessa data (soma o que ainda não foi pago; abatimentos parciais já descontam)
+    for (const c of cartoes) {
+      if (!venceNaData(data, c.diaVencimento)) continue;
+      const fatura = doMes
+        .filter(t => t.tipo === 'DESPESA' && semAcento(t.cartao_nome) === semAcento(c.nome) && !t.fatura_paga)
+        .reduce((a, t) => a + Number(t.valor || 0), 0);
+      if (fatura > 0) itens.push(`• Fatura do cartão ${c.nome} — *${brl(fatura)}*`);
+    }
+
+    if (itens.length > 0) {
+      const [, mes, dia] = data.split('-');
+      blocos.push(`📅 *${rotulo} (${dia}/${mes})*\n${itens.join('\n')}`);
+    }
+  }
+  return blocos;
+}
+
 // teste = true: disparo pedido pelo próprio usuário no site (ignora horário e o "já avisei hoje"
 // e responde mesmo quando não há nada vencendo). Sem teste: rotina automática, uma vez por dia.
 async function verificarAlertasVencimento({ teste = false, apenasUserId = null } = {}) {
   try {
     const agora = new Date();
     const brTime = new Date(agora.getTime() - 3 * 60 * 60 * 1000);
-    const diaHoje = brTime.getUTCDate();
     const horaAtual = brTime.getUTCHours();
     const dataHojeStr = brTime.toISOString().split('T')[0];
-    const anoMesAtual = dataHojeStr.slice(0, 7);
+    const JANELAS_LEMBRETE = janelasDeLembrete(brTime);
 
     if (!teste && horaAtual < 8) return;
 
@@ -999,52 +1070,23 @@ async function verificarAlertasVencimento({ teste = false, apenasUserId = null }
       const contasFixas = userData.contas_fixas || userData.contasFixas || [];
       const cartoes = userData.cartoes || [];
 
-      const snapTrans = await db.collection('users').doc(userId).collection('transacoes')
-        .where('anoMes', '==', anoMesAtual)
-        .get();
-      const transMes = snapTrans.docs.map(d => d.data());
-
-      let avisos = [];
-
-      for (const cf of contasFixas) {
-        if (Number(cf.diaVencimento) === diaHoje) {
-          const jaPaga = transMes.some(
-            t => (t.conta_fixa_id === cf.id || semAcento(t.descricao).includes(semAcento(cf.nome))) && t.pago !== false
-          );
-          if (!jaPaga) {
-            avisos.push(`• *${cf.nome} (Conta Fixa) — R$ ${Number(cf.valorPadrao || 0).toFixed(2)}*`);
-          }
-        }
-      }
-
-      const agendadasHoje = transMes.filter(
-        t => t.pago === false && t.data_vencimento === dataHojeStr
-      );
-      for (const ag of agendadasHoje) {
-        avisos.push(`• *${ag.descricao} (${ag.tipo === 'RECEITA' ? 'A Receber' : 'A Pagar'}) — R$ ${Number(ag.valor || 0).toFixed(2)}*`);
-      }
-
-      for (const c of cartoes) {
-        if (Number(c.diaVencimento) === diaHoje) {
-          const faturaMes = transMes
-            .filter(t => t.tipo === 'DESPESA' && semAcento(t.cartao_nome) === semAcento(c.nome) && !t.fatura_paga)
-            .reduce((a, b) => a + Number(b.valor || 0), 0);
-          if (faturaMes > 0) {
-            avisos.push(`• *Fatura Cartão ${c.nome} — R$ ${faturaMes.toFixed(2)}*`);
-          }
-        }
-      }
+      const blocos = montarLembretesDeVencimento({
+        janelas: JANELAS_LEMBRETE,
+        contasFixas,
+        cartoes,
+        transacoes: await buscarTransacoesDosMeses(userId, JANELAS_LEMBRETE.map(j => j.data.slice(0, 7)))
+      });
+      const avisos = blocos; // um bloco por dia que tem algo vencendo
 
       if (avisos.length > 0) {
         await enviarMensagemSegura(sock, remoteJid, {
-          text: `🔔 *Alerta de Vencimento Hoje (${formatarDataBR(dataHojeStr)})*\n\n` +
-                `Você possui os seguintes compromissos vencendo hoje:\n` +
-                `${avisos.join('\n')}\n\n` +
-                `💡 _Você pode dar baixa enviando "paguei [nome da conta] no pix" aqui no WhatsApp!_`
+          text: `🔔 *Lembrete de Vencimentos*\n\n` +
+                `${blocos.join('\n\n')}\n\n` +
+                `💡 _Quando pagar, envie "paguei [nome da conta] no pix" aqui no WhatsApp para dar baixa._`
         });
       } else if (teste) {
         await enviarMensagemSegura(sock, remoteJid, {
-          text: `🔔 *Teste de Alerta FinZap (${formatarDataBR(dataHojeStr)})*\n\n✅ Nenhuma conta ou fatura em aberto vence no dia de hoje (Dia ${diaHoje}).`
+          text: `🔔 *Teste de Alerta FinZap (${formatarDataBR(dataHojeStr)})*\n\n✅ Nenhuma conta ou fatura em aberto vence hoje, amanhã nem nos próximos 3 dias.`
         });
       }
 
