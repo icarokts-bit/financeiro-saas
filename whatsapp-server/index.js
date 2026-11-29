@@ -199,6 +199,14 @@ const validarChaveInterna = (req, res, next) => {
   next();
 };
 
+// Fecha uma conexão do WhatsApp sem deslogar. Na versão 7 do Baileys o end() é assíncrono:
+// o erro dele (conexão já fechada) é ignorado aqui em vez de virar uma promessa rejeitada solta.
+const encerrarSocket = (sock) => {
+  try {
+    Promise.resolve(sock?.end(undefined)).catch(() => {});
+  } catch (e) { /* já fechada */ }
+};
+
 const sessions = new Map();
 const userJids = new Map();
 const sentMessagesCache = new Map();
@@ -642,7 +650,7 @@ app.post(['/conectar', '/whatsapp/iniciar'], autenticarUsuario, limiteConexaoWpp
     tentativasReconexao.delete(userId);
     tentativas405.delete(userId);
     if (sockAntigo) {
-      try { sockAntigo.end(undefined); } catch (e) {}
+      encerrarSocket(sockAntigo);
     }
 
     limparPastaSessaoLocal(userId);
@@ -701,7 +709,6 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: process.env.WA_LOG_LEVEL || 'warn' }),
-      printQRInTerminal: false,
       browser: Browsers.macOS('Desktop'),
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
@@ -718,7 +725,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     const anterior = sessions.get(userId);
     sessions.set(userId, sock);
     if (anterior && anterior !== sock) {
-      try { anterior.end(undefined); } catch (e) {}
+      encerrarSocket(anterior);
     }
     sock.ev.on('creds.update', saveCreds);
 
@@ -1980,7 +1987,7 @@ async function encerrarComCalma(sinal) {
   servidorEncerrando = true;
   console.log(`🛑 ${sinal} recebido: encerrando ${sessions.size} conexão(ões) do WhatsApp sem deslogar...`);
   for (const [, sock] of sessions) {
-    try { sock.end(undefined); } catch (e) { /* já fechada */ }
+    encerrarSocket(sock);
   }
   sessions.clear();
   await new Promise(r => setTimeout(r, 3000)); // tempo para as últimas gravações da sessão no volume
