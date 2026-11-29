@@ -1087,63 +1087,86 @@ async function salvarRegraAprendida(userId, termo, categoria, subcategoria) {
   } catch (e) {}
 }
 
+// Testa palavras INTEIRAS (aceitando plural com "s"/"es"), e não pedaços de palavra:
+// antes "das" achava "vendas", "ovo" achava "novo", "sal" achava "salao" e "99" achava qualquer valor.
+const cacheRegexPalavras = new Map();
+const temPalavra = (texto, termos) => {
+  let re = cacheRegexPalavras.get(termos);
+  if (!re) {
+    re = new RegExp(`\\b(?:${termos})(?:s|es)?\\b`, 'i');
+    cacheRegexPalavras.set(termos, re);
+  }
+  return re.test(semAcento(texto));
+};
+
+// Nome de categoria/subcategoria criada pela pessoa (pode ter espaço, "/" etc.), comparado como palavras inteiras
+const temTermoExato = (texto, termo) => {
+  const limpar = (s) => semAcento(s).replace(/[^a-z0-9]+/g, ' ').trim();
+  const t = limpar(termo);
+  return !!t && ` ${limpar(texto)} `.includes(` ${t} `);
+};
+
 function classificarCategoriaESubcategoria(pLimpo, isReceita, categorias, subcategoriasMap = {}) {
   if (isReceita) {
-    if (/salario|pagamento|pro-labore|adiantamento/i.test(pLimpo)) {
+    if (temPalavra(pLimpo, 'salario|pagamento|pro labore|pro-labore|adiantamento')) {
       return { categoria: 'Receita', subcategoria: 'Salário', reconhecida: true };
     }
     return { categoria: 'Receita', subcategoria: 'Vendas / Extras', reconhecida: true };
   }
 
   // PRIORIDADE 1: Compras Online e E-commerce
-  if (/mercado livre|shopee|amazon|shein|aliexpress|magalu|magazine|americanas/i.test(pLimpo)) {
+  if (temPalavra(pLimpo, 'mercado livre|shopee|amazon|shein|aliexpress|magalu|magazine luiza|americanas')) {
     return { categoria: 'Outros', subcategoria: 'Compras Online', reconhecida: true };
   }
 
-  // PRIORIDADE 2: Alimentação
-  if (/mercado|supermercado|atacadao|assai|tenda|compras|feira|acougue|hortifruti|laranja|maca|banana|uva|morango|fruta|verdura|legume|cebola|alho|tomate|batata|arroz|feijao|macarrao|carne|frango|peixe|ovo|leite|pao|queijo|presunto|manteiga|oleo|azeite|acucar|sal|sabao|detergente|papel higienico/i.test(pLimpo)) {
-    return { categoria: 'Alimentação', subcategoria: 'Mercado', reconhecida: true };
-  }
-
-  if (/lanche|hamburguer|burger|pizza|pizzaria|restaurante|ifood|padaria|almoco|jantar|cafe|sorvete|acai|pastel|salgado|churrasco|barzinho|bebida|cerveja|refrigerante|suco|doceria|bolo|chocolate/i.test(pLimpo)) {
-    return { categoria: 'Alimentação', subcategoria: 'Lazer', reconhecida: true };
-  }
-
-  if (/uber|99|taxi|onibus|metro|passagem|estacionamento|pedagio/i.test(pLimpo)) {
-    return { categoria: 'Transporte', subcategoria: 'Apps / Pedágio', reconhecida: true };
-  }
-  if (/gasolina|etanol|alcool|diesel|combustivel|posto|abastecimento/i.test(pLimpo)) {
-    return { categoria: 'Transporte', subcategoria: 'Combustível', reconhecida: true };
-  }
-  if (/mecanico|oficina|oleo do motor|pneu|ipva|licenciamento|seguro auto|lavagem/i.test(pLimpo)) {
+  // Manutenção do carro antes de Alimentação ("óleo do motor" não é compra de mercado)
+  if (temPalavra(pLimpo, 'mecanico|oficina|oleo do motor|troca de oleo|pneu|ipva|licenciamento|seguro auto|seguro do carro|lavagem|lava jato')) {
     return { categoria: 'Transporte', subcategoria: 'Manutenção / Veículo', reconhecida: true };
   }
 
-  if (/cinema|passeio|parque|show|ingresso|viagem|hotel|pousada|shopping|jogo|game|brinquedo/i.test(pLimpo)) {
+  // PRIORIDADE 2: Alimentação
+  if (temPalavra(pLimpo, 'mercado|supermercado|atacadao|assai|tenda|compras|feira|acougue|hortifruti|laranja|maca|banana|uva|morango|fruta|verdura|legume|cebola|alho|tomate|batata|arroz|feijao|macarrao|carne|frango|peixe|ovo|leite|pao|paes|queijo|presunto|manteiga|oleo|azeite|acucar|sal|sabao|detergente|papel higienico')) {
+    return { categoria: 'Alimentação', subcategoria: 'Mercado', reconhecida: true };
+  }
+
+  if (temPalavra(pLimpo, 'lanche|hamburguer|hamburgueria|burger|pizza|pizzaria|restaurante|ifood|padaria|almoco|jantar|cafe|sorvete|acai|pastel|pasteis|salgado|churrasco|barzinho|bebida|cerveja|refrigerante|suco|doceria|bolo|chocolate')) {
+    return { categoria: 'Alimentação', subcategoria: 'Lazer', reconhecida: true };
+  }
+
+  // "99" só como app de corrida ("99 pop", "99pop", "corrida 99"), nunca um valor solto
+  if (temPalavra(pLimpo, 'uber|99 ?pop|99 ?taxi|99 app|corrida 99|corrida|taxi|onibus|metro|passagem|estacionamento|pedagio')) {
+    return { categoria: 'Transporte', subcategoria: 'Apps / Pedágio', reconhecida: true };
+  }
+  if (temPalavra(pLimpo, 'gasolina|etanol|alcool|diesel|combustivel|posto|abastecimento|abasteci')) {
+    return { categoria: 'Transporte', subcategoria: 'Combustível', reconhecida: true };
+  }
+
+  if (temPalavra(pLimpo, 'cinema|passeio|parque|show|ingresso|viagem|hotel|pousada|shopping|jogo|game|brinquedo')) {
     return { categoria: 'Lazer', subcategoria: 'Passeios', reconhecida: true };
   }
-  if (/netflix|spotify|prime|disney|hbo|youtube|streaming|assinatura/i.test(pLimpo)) {
+  if (temPalavra(pLimpo, 'netflix|spotify|prime video|amazon prime|disney|hbo|youtube|streaming|assinatura')) {
     return { categoria: 'Lazer', subcategoria: 'Streaming', reconhecida: true };
   }
 
-  if (/luz|energia|agua|sabesp|gas|internet|wifi|telefone|celular|vivo|claro|tim|aluguel|condominio|iptu|boleto|imposto|mei|das|contador|escola|faculdade|curso|farmacia|remedio|medico|consulta|exame|dentista/i.test(pLimpo)) {
-    if (/luz|energia|agua|gas|internet|telefone|celular|aluguel|condominio|iptu/i.test(pLimpo)) {
-      return { categoria: 'Contas', subcategoria: 'Casa / Fixas', reconhecida: true };
-    }
-    if (/farmacia|remedio|medico|consulta|exame|dentista/i.test(pLimpo)) {
-      return { categoria: 'Contas', subcategoria: 'Saúde / Farmácia', reconhecida: true };
-    }
+  if (temPalavra(pLimpo, 'luz|energia|agua|sabesp|gas|internet|wifi|telefone|celular|aluguel|condominio|iptu')) {
+    return { categoria: 'Contas', subcategoria: 'Casa / Fixas', reconhecida: true };
+  }
+  if (temPalavra(pLimpo, 'farmacia|remedio|medico|consulta|exame|dentista')) {
+    return { categoria: 'Contas', subcategoria: 'Saúde / Farmácia', reconhecida: true };
+  }
+  // Operadoras e o DAS do MEI só com o contexto certo ("vivo" e "claro" sozinhos são palavras comuns)
+  if (temPalavra(pLimpo, 'conta da vivo|conta vivo|conta da claro|conta claro|conta da tim|conta tim|boleto|imposto|das mei|das do mei|guia das|mei|contador|escola|faculdade|curso')) {
     return { categoria: 'Contas', subcategoria: 'Boletos / Serviços', reconhecida: true };
   }
 
   for (const cat of categorias) {
     const subs = subcategoriasMap[cat] || [];
     for (const sub of subs) {
-      if (pLimpo.includes(semAcento(sub))) {
+      if (temTermoExato(pLimpo, sub)) {
         return { categoria: cat, subcategoria: sub, reconhecida: true };
       }
     }
-    if (pLimpo.includes(semAcento(cat))) {
+    if (temTermoExato(pLimpo, cat)) {
       return { categoria: cat, subcategoria: subs[0] || 'Geral', reconhecida: true };
     }
   }
