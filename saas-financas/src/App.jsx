@@ -102,6 +102,40 @@ const acharPorNome = (texto, lista, permitirParcial = true) => {
   return melhor ? { item: melhor } : {};
 };
 
+// ===== Valores e transferências no simulador (mesma regra do robô do servidor) =====
+// "1.500,00" -> "1500.00" | "2.000" -> "2000" | "12,5" -> "12.5"
+const normalizarValoresBR = (texto) =>
+  String(texto || '')
+    .replace(/\b(\d{1,3}(?:\.\d{3})+),(\d{1,2})\b/g, (_, inteiro, dec) => `${inteiro.replace(/\./g, '')}.${dec}`)
+    .replace(/\b(\d{1,3}(?:\.\d{3})+)\b(?![.,]\d)/g, (m) => m.replace(/\./g, ''))
+    .replace(/(\d),(\d{1,2})\b/g, '$1.$2');
+
+// Primeiro valor em dinheiro do texto, ignorando parcelas ("10x") e números grudados em nomes ("C6")
+const acharValorNoTexto = (texto) => {
+  for (const m of String(texto || '').matchAll(/\d+(?:\.\d{1,2})?/g)) {
+    const depois = texto.slice(m.index + m[0].length);
+    if (/^\d/.test(depois)) continue;
+    if (m.index > 0 && /[a-zA-ZÀ-ÿ]/.test(texto[m.index - 1])) continue;
+    if (/^\s*(?:x\b|vezes\b|parcelas?\b)/i.test(depois)) continue;
+    return m;
+  }
+  return null;
+};
+
+// "transferi 4500 do C6 Bank para Aplicação C6" -> { valor, origem, destino }: origem antes do "para", destino depois
+const interpretarTransferencia = (textoUsuario, bancosLista) => {
+  const valorMatch = acharValorNoTexto(normalizarValoresBR(textoUsuario));
+  const valor = valorMatch ? parseFloat(valorMatch[0]) : 0;
+  const limpo = normalizarTexto(textoUsuario).replace(/\s+/g, ' ').trim();
+  const partes = limpo.split(/\s(?:para|pro|pra)\s/);
+  if (partes.length < 2) return { valor, origem: null, destino: null };
+  return {
+    valor,
+    origem: acharPorNome(partes[0], bancosLista, true).item?.nome || null,
+    destino: acharPorNome(partes.slice(1).join(' '), bancosLista, true).item?.nome || null
+  };
+};
+
 // Altera uma lista do documento do usuário (bancos, cartoes, contas_fixas) de forma ATÔMICA:
 // lê a versão mais recente no servidor e aplica a mudança em cima dela. Assim, duas abas ou dois aparelhos
 // mexendo ao mesmo tempo (ou um duplo clique) não apagam a alteração um do outro.
@@ -654,17 +688,24 @@ export default function App() {
     if (!valorNum || valorNum <= 0 || formTransferencia.bancoOrigem === formTransferencia.bancoDestino) {
       return alert('Selecione bancos diferentes e um valor válido.');
     }
+    const salvou = await tentarSalvar(() => gravarTransferencia(formTransferencia.bancoOrigem, formTransferencia.bancoDestino, valorNum));
+    if (!salvou) return;
+    setFormTransferencia({ ...formTransferencia, valor: '' });
+    alert('Transferência realizada com sucesso!');
+  };
 
+  // Grava a transferência: saída numa conta e entrada na outra (fora dos gastos e receitas do mês)
+  const gravarTransferencia = async (origem, destino, valorNum) => {
     const batch = writeBatch(db);
     const refSaida = doc(collection(db, 'users', user.uid, 'transacoes'));
     const refEntrada = doc(collection(db, 'users', user.uid, 'transacoes'));
 
     batch.set(refSaida, {
-      descricao: `Transferência para ${formTransferencia.bancoDestino}`,
+      descricao: `Transferência para ${destino}`,
       valor: valorNum,
       tipo: 'DESPESA',
       metodo: 'TRANSFERENCIA',
-      banco_nome: formTransferencia.bancoOrigem,
+      banco_nome: origem,
       categoria: 'Outros',
       subcategoria: 'Transferência',
       pago: true,
@@ -674,11 +715,11 @@ export default function App() {
     });
 
     batch.set(refEntrada, {
-      descricao: `Transferência de ${formTransferencia.bancoOrigem}`,
+      descricao: `Transferência de ${origem}`,
       valor: valorNum,
       tipo: 'RECEITA',
       metodo: 'TRANSFERENCIA',
-      banco_nome: formTransferencia.bancoDestino,
+      banco_nome: destino,
       categoria: 'Receita',
       subcategoria: 'Transferência',
       pago: true,
@@ -688,8 +729,6 @@ export default function App() {
     });
 
     await batch.commit();
-    setFormTransferencia({ ...formTransferencia, valor: '' });
-    alert('Transferência realizada com sucesso!');
   };
 
   const lancarContaAgendada = async (e) => {
@@ -1493,6 +1532,26 @@ export default function App() {
         }]);
         setProcessando(false);
         return;
+      }
+
+      // Transferência entre contas: "transferi 4500 do C6 Bank para Aplicação C6" (mesma regra do robô do WhatsApp)
+      const txtNormTransf = normalizarTexto(textoUsuario);
+      const palavraDeTransferencia = /\b(transferir|transferencia|transferi|transf)\b/.test(txtNormTransf);
+      if (palavraDeTransferencia || /\b(passei|movi|mandei)\b.*\b(para|pro|pra)\b/.test(txtNormTransf)) {
+        const { valor, origem, destino } = interpretarTransferencia(textoUsuario, bancos);
+        if (valor > 0 && (origem || destino || palavraDeTransferencia)) {
+          let resposta;
+          if (!origem || !destino || origem === destino) {
+            resposta = `🔄 *Não reconheci as duas contas da transferência.*\nEscreva assim: *transferi ${valor} do ${bancos[0]?.nome || 'Banco A'} para ${bancos[1]?.nome || 'Banco B'}*\n\nSuas contas: ${bancos.map(b => b.nome).join(', ') || 'nenhuma conta cadastrada'}`;
+          } else {
+            await gravarTransferencia(origem, destino, valor);
+            setPendenteSimulador(null); // uma transferência cancela qualquer pergunta que estivesse aberta
+            resposta = `🔄 *Transferência de R$ ${valor.toFixed(2)} de ${origem} para ${destino} realizada!*`;
+          }
+          setHistoricoChat(prev => [...prev, { autor: 'bot', texto: resposta }]);
+          setProcessando(false);
+          return;
+        }
       }
 
       if (pendenteSimulador && pendenteSimulador.itens) {
