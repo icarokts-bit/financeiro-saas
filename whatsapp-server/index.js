@@ -216,18 +216,29 @@ const JANELA_MENSAGEM_ATRASADA_MS = 12 * 60 * 60 * 1000;
 
 // Diagnóstico: quantas mensagens (de qualquer conversa) cada conexão recebeu no último minuto.
 // Mostra se o WhatsApp está entregando algo à conexão, sem registrar nada das mensagens.
-const eventosPorUsuario = new Map(); // userId -> { notify, append, outros }
+const eventosPorUsuario = new Map(); // userId -> { notify, append, outros, brutos, brutosAtrasados }
+const contadorDe = (userId) => {
+  const c = eventosPorUsuario.get(userId) || { notify: 0, append: 0, outros: 0, brutos: 0, brutosAtrasados: 0 };
+  eventosPorUsuario.set(userId, c);
+  return c;
+};
 const contarEventoRecebido = (userId, evento) => {
-  const c = eventosPorUsuario.get(userId) || { notify: 0, append: 0, outros: 0 };
+  const c = contadorDe(userId);
   const n = evento?.messages?.length || 0;
   if (evento?.type === 'notify') c.notify += n;
   else if (evento?.type === 'append') c.append += n;
   else c.outros += n;
-  eventosPorUsuario.set(userId, c);
+};
+// Pacote de mensagem que chegou do WhatsApp ANTES de a biblioteca descriptografar.
+// Se chegam pacotes mas não mensagens, o problema está no processamento; se nem pacotes chegam, o WhatsApp não está enviando.
+const contarPacoteBruto = (userId, node) => {
+  const c = contadorDe(userId);
+  c.brutos += 1;
+  if (node?.attrs?.offline) c.brutosAtrasados += 1;
 };
 setInterval(() => {
   for (const [userId, c] of eventosPorUsuario) {
-    console.log(`📨 ${userId}: últimos 60s — ${c.notify} entregue(s) na hora, ${c.append} atrasada(s)/cópias, ${c.outros} outras`);
+    console.log(`📨 ${userId}: últimos 60s — pacotes do WhatsApp: ${c.brutos} (${c.brutosAtrasados} atrasados) • mensagens: ${c.notify} na hora, ${c.append} atrasadas/cópias, ${c.outros} outras`);
   }
   eventosPorUsuario.clear();
 }, 60 * 1000).unref();
@@ -891,6 +902,8 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         }
       }
     };
+
+    sock.ws.on('CB:message', (node) => contarPacoteBruto(userId, node));
 
     sock.ev.on('messages.upsert', async (evento) => {
       contarEventoRecebido(userId, evento);
