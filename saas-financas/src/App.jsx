@@ -16,7 +16,7 @@ import {
 } from 'recharts';
 import {
   onAuthStateChanged, signInWithEmailAndPassword,
-  createUserWithEmailAndPassword, signOut
+  createUserWithEmailAndPassword, signOut, sendPasswordResetEmail
 } from 'firebase/auth';
 import {
   collection, doc, setDoc, addDoc, updateDoc,
@@ -264,6 +264,8 @@ export default function App() {
   const [emailInput, setEmailInput] = useState('');
   const [senhaInput, setSenhaInput] = useState('');
   const [erroAuth, setErroAuth] = useState('');
+  const [avisoAuth, setAvisoAuth] = useState(''); // mensagem de sucesso (ex.: e-mail de nova senha enviado)
+  const [enviandoRedefinicao, setEnviandoRedefinicao] = useState(false);
   const [statusAssinatura, setStatusAssinatura] = useState('VERIFICANDO');
   const [acessoAteMs, setAcessoAteMs] = useState(null);
   const [onboardingConcluido, setOnboardingConcluido] = useState(null); // null = ainda carregando
@@ -530,17 +532,61 @@ export default function App() {
     }
   }, [bancos]);
 
+  // Traduz os erros do login/cadastro do Firebase para mensagens claras
+  const mensagemErroAuth = (codigo) => {
+    switch (codigo) {
+      case 'auth/invalid-credential':
+      case 'auth/wrong-password':
+      case 'auth/user-not-found':
+        return 'E-mail ou senha incorretos. Se esqueceu a senha, clique em "Esqueci minha senha".';
+      case 'auth/email-already-in-use':
+        return 'Já existe uma conta com este e-mail. Faça login ou use "Esqueci minha senha".';
+      case 'auth/weak-password':
+        return 'A senha precisa ter pelo menos 6 caracteres.';
+      case 'auth/invalid-email':
+        return 'E-mail inválido. Confira se digitou certo.';
+      case 'auth/too-many-requests':
+        return 'Muitas tentativas seguidas. Aguarde alguns minutos ou redefina sua senha.';
+      case 'auth/network-request-failed':
+        return 'Sem conexão com a internet. Verifique e tente de novo.';
+      default:
+        return 'Não foi possível entrar agora. Tente de novo em instantes.';
+    }
+  };
+
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
     setErroAuth('');
+    setAvisoAuth('');
     try {
       if (isLoginMode) {
-        await signInWithEmailAndPassword(auth, emailInput, senhaInput);
+        await signInWithEmailAndPassword(auth, emailInput.trim(), senhaInput);
       } else {
-        await createUserWithEmailAndPassword(auth, emailInput, senhaInput);
+        await createUserWithEmailAndPassword(auth, emailInput.trim(), senhaInput);
       }
     } catch (err) {
-      setErroAuth('Falha na autenticação. Verifique seu e-mail e senha.');
+      setErroAuth(mensagemErroAuth(err?.code));
+    }
+  };
+
+  // "Esqueci minha senha": o Firebase manda um e-mail com o link para criar uma senha nova
+  const enviarRedefinicaoSenha = async () => {
+    setErroAuth('');
+    setAvisoAuth('');
+    const email = emailInput.trim();
+    if (!email) return setErroAuth('Digite seu e-mail no campo acima e clique de novo em "Esqueci minha senha".');
+    setEnviandoRedefinicao(true);
+    try {
+      auth.languageCode = 'pt-BR'; // e-mail em português
+      await sendPasswordResetEmail(auth, email);
+      // Mesma mensagem exista ou não a conta (não revela quais e-mails estão cadastrados)
+      setAvisoAuth(`Se existir uma conta com ${email}, enviamos um link para criar uma nova senha. Confira a caixa de entrada e o spam.`);
+    } catch (err) {
+      setErroAuth(err?.code === 'auth/invalid-email' || err?.code === 'auth/too-many-requests' || err?.code === 'auth/network-request-failed'
+        ? mensagemErroAuth(err.code)
+        : 'Não foi possível enviar o e-mail agora. Tente de novo em instantes.');
+    } finally {
+      setEnviandoRedefinicao(false);
     }
   };
 
@@ -1790,6 +1836,11 @@ export default function App() {
               {erroAuth}
             </div>
           )}
+          {avisoAuth && (
+            <div className="mb-4 p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-400 text-xs text-center font-medium">
+              {avisoAuth}
+            </div>
+          )}
 
           <form onSubmit={handleAuthSubmit} className="space-y-4">
             <div>
@@ -1800,18 +1851,27 @@ export default function App() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5">Senha</label>
-              <input 
-                type="password" required placeholder="••••••••" value={senhaInput} onChange={e => setSenhaInput(e.target.value)} 
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-medium text-slate-400">Senha</label>
+                {isLoginMode && (
+                  <button type="button" onClick={enviarRedefinicaoSenha} disabled={enviandoRedefinicao} className="text-[11px] text-emerald-400 hover:text-emerald-300 hover:underline font-medium disabled:opacity-60">
+                    {enviandoRedefinicao ? 'Enviando...' : 'Esqueci minha senha'}
+                  </button>
+                )}
+              </div>
+              <input
+                type="password" required placeholder="••••••••" value={senhaInput} onChange={e => setSenhaInput(e.target.value)}
+                minLength={isLoginMode ? undefined : 6}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-sm text-slate-200 focus:outline-none focus:border-emerald-500 transition"
               />
+              {!isLoginMode && <p className="text-[11px] text-slate-500 mt-1">Mínimo de 6 caracteres.</p>}
             </div>
             <button type="submit" className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-3.5 rounded-xl text-sm transition shadow-lg shadow-emerald-500/20">
               {isLoginMode ? 'Acessar Painel' : 'Criar Conta Gratuita'}
             </button>
           </form>
 
-          <button onClick={() => setIsLoginMode(!isLoginMode)} className="mt-6 text-xs text-emerald-400 hover:text-emerald-300 w-full text-center block transition font-medium">
+          <button onClick={() => { setIsLoginMode(!isLoginMode); setErroAuth(''); setAvisoAuth(''); }} className="mt-6 text-xs text-emerald-400 hover:text-emerald-300 w-full text-center block transition font-medium">
             {isLoginMode ? 'Não tem uma conta? Cadastre-se' : 'Já tem uma conta? Faça login'}
           </button>
         </div>
