@@ -214,6 +214,24 @@ const userJids = new Map();
 // depois de muito tempo fora do ar, comandos velhos não são reexecutados
 const JANELA_MENSAGEM_ATRASADA_MS = 12 * 60 * 60 * 1000;
 
+// Diagnóstico: quantas mensagens (de qualquer conversa) cada conexão recebeu no último minuto.
+// Mostra se o WhatsApp está entregando algo à conexão, sem registrar nada das mensagens.
+const eventosPorUsuario = new Map(); // userId -> { notify, append, outros }
+const contarEventoRecebido = (userId, evento) => {
+  const c = eventosPorUsuario.get(userId) || { notify: 0, append: 0, outros: 0 };
+  const n = evento?.messages?.length || 0;
+  if (evento?.type === 'notify') c.notify += n;
+  else if (evento?.type === 'append') c.append += n;
+  else c.outros += n;
+  eventosPorUsuario.set(userId, c);
+};
+setInterval(() => {
+  for (const [userId, c] of eventosPorUsuario) {
+    console.log(`📨 ${userId}: últimos 60s — ${c.notify} entregue(s) na hora, ${c.append} atrasada(s)/cópias, ${c.outros} outras`);
+  }
+  eventosPorUsuario.clear();
+}, 60 * 1000).unref();
+
 // IDs das mensagens já processadas (evita processar a mesma duas vezes). Guarda as 2.000 mais recentes.
 const mensagensJaProcessadas = new Set();
 const lembrarMensagemProcessada = (id) => {
@@ -857,6 +875,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     };
 
     sock.ev.on('messages.upsert', async (evento) => {
+      contarEventoRecebido(userId, evento);
       try {
         await tratarMensagemRecebida(evento);
       } catch (e) {
@@ -883,12 +902,20 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       // O robô só responde na conversa "Você mesmo": conversas com outras pessoas saem aqui, sem log
       const meuNumero = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
       const meuLid = (sock.user?.lid || state.creds?.me?.lid || '').split(':')[0].split('@')[0];
-      const destinoNumero = remoteJid.split(':')[0].split('@')[0];
-      // Só segue com CERTEZA de que é a conversa consigo mesmo (pelo número ou pelo LID)
-      const ehConversaComigo =
-        (remoteJid.endsWith('@s.whatsapp.net') && !!meuNumero && destinoNumero === meuNumero) ||
-        (remoteJid.endsWith('@lid') && !!meuLid && destinoNumero === meuLid);
-      if (!ehConversaComigo) return;
+      // Só segue com CERTEZA de que é a conversa consigo mesmo. Confere o identificador da conversa e o
+      // alternativo (remoteJidAlt, da versão 7: o número quando a conversa vem pelo LID, ou o contrário)
+      const usuarioDoJid = (jid) => String(jid || '').split(':')[0].split('@')[0];
+      const meusIds = new Set([meuNumero, meuLid].filter(Boolean));
+      const remoteJidAlt = msg.key?.remoteJidAlt || '';
+      const ehConversaComigo = [remoteJid, remoteJidAlt].some(j =>
+        (String(j).endsWith('@s.whatsapp.net') || String(j).endsWith('@lid')) && meusIds.has(usuarioDoJid(j)));
+      if (!ehConversaComigo) {
+        // Diagnóstico (só para mensagens enviadas por você): mostra por que não foi reconhecida, sem expor números
+        if (msg.key?.fromMe) {
+          ignorar(`não reconhecida como conversa com você mesmo: temNumero=${!!meuNumero}, temLid=${!!meuLid}, alt=${remoteJidAlt ? '@' + remoteJidAlt.split('@')[1] : 'nenhum'}`);
+        }
+        return;
+      }
 
       // "notify" = entregue na hora. "append" = entregue ATRASADA pelo WhatsApp (ele segurou enquanto achava que este
       // aparelho estava fora do ar e entregou na reconexão) ou cópia de uma mensagem que o próprio robô enviou.
