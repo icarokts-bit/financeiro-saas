@@ -259,6 +259,8 @@ export default function App() {
   const [whatsappStatus, setWhatsappStatus] = useState('DISCONNECTED');
   const [whatsappQrCode, setWhatsappQrCode] = useState('');
   const [whatsappErro, setWhatsappErro] = useState('');
+  // Aviso do servidor quando a conexão está "aberta" mas sem receber mensagens
+  const [whatsappAlerta, setWhatsappAlerta] = useState('');
   const [whatsappQrEm, setWhatsappQrEm] = useState(null);
   const [agoraMs, setAgoraMs] = useState(Date.now());
   const [carregandoQr, setCarregandoQr] = useState(false);
@@ -387,6 +389,7 @@ export default function App() {
       setWhatsappStatus(data.whatsapp_status || 'DISCONNECTED');
       setWhatsappQrCode(data.whatsapp_qrcode || data.whatsapp_qr || '');
       setWhatsappErro(data.whatsapp_erro || '');
+      setWhatsappAlerta(data.whatsapp_alerta || '');
       setWhatsappQrEm(data.whatsapp_qr_em || null);
       if (Array.isArray(data.categorias) && data.categorias.length > 0) setCategorias(data.categorias);
       if (data.subcategorias && typeof data.subcategorias === 'object') setSubcategorias(data.subcategorias);
@@ -2422,7 +2425,7 @@ export default function App() {
               <span className="flex items-center gap-3">
                 <QrCode className="w-4 h-4" /> Conexão WhatsApp
               </span>
-              <span className={`w-2.5 h-2.5 rounded-full ${whatsappStatus === 'CONNECTED' ? 'bg-emerald-400 shadow-sm shadow-emerald-400' : 'bg-amber-400 animate-pulse'}`}></span>
+              <span className={`w-2.5 h-2.5 rounded-full ${whatsappStatus === 'CONNECTED' && !whatsappAlerta ? 'bg-emerald-400 shadow-sm shadow-emerald-400' : whatsappErro ? 'bg-rose-400 animate-pulse' : 'bg-amber-400 animate-pulse'}`}></span>
             </button>
 
             {isMaster && (
@@ -2448,6 +2451,19 @@ export default function App() {
       <main className="flex-1 p-6 md:p-8 overflow-y-auto grid grid-cols-1 lg:grid-cols-3 gap-8 bg-slate-950">
         
         <div className="lg:col-span-2 space-y-6">
+
+          {/* AVISO: WhatsApp com problema (conectado sem receber, ou desconectado pelo WhatsApp) */}
+          {abaAtiva !== 'whatsapp' && (whatsappAlerta || (whatsappErro && whatsappStatus !== 'CONNECTED')) && (
+            <div className={`text-xs rounded-2xl px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-2 border ${whatsappAlerta ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {whatsappAlerta ? 'Seu WhatsApp parece não estar recebendo mensagens. O robô pode não responder.' : `WhatsApp desconectado: ${whatsappErro}`}
+              </span>
+              <button onClick={() => setAbaAtiva('whatsapp')} className={`font-bold px-3 py-1.5 rounded-lg shrink-0 ${whatsappAlerta ? 'bg-amber-500 hover:bg-amber-400 text-slate-950' : 'bg-rose-500 hover:bg-rose-400 text-white'}`}>
+                Resolver
+              </button>
+            </div>
+          )}
 
           {/* PAINEL ADMIN MASTER */}
           {!isMaster && statusAssinatura === 'TESTE' && acessoAteMs && (
@@ -3857,7 +3873,22 @@ export default function App() {
               </div>
 
               <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl flex flex-col items-center justify-center min-h-[260px]">
-                {whatsappStatus === 'CONNECTED' ? (
+                {whatsappStatus === 'CONNECTED' && whatsappAlerta ? (
+                  // Conectado, mas o servidor detectou que não está recebendo mensagens
+                  <div className="space-y-3 py-6 px-2 max-w-sm">
+                    <div className="w-12 h-12 bg-amber-500/20 text-amber-400 rounded-full flex items-center justify-center mx-auto">
+                      <AlertTriangle className="w-6 h-6" />
+                    </div>
+                    <p className="text-sm font-bold text-amber-400">Conexão com problema</p>
+                    <p className="text-xs text-slate-400">{whatsappAlerta}</p>
+                    <button
+                      onClick={async () => { await desconectarWhatsApp(); setTimeout(() => solicitarConexaoWhatsApp(), 1500); }}
+                      className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-4 py-2 rounded-xl transition"
+                    >
+                      Reconectar com novo QR Code
+                    </button>
+                  </div>
+                ) : whatsappStatus === 'CONNECTED' ? (
                   <div className="space-y-3 py-8">
                     <div className="w-12 h-12 bg-emerald-500/20 text-emerald-400 rounded-full flex items-center justify-center mx-auto">
                       <CheckCircle2 className="w-6 h-6" />

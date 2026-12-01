@@ -240,6 +240,99 @@ async function garantirModoAtivo(sock, userId) {
   console.warn(`⚠️ ${userId}: não foi possível confirmar o modo ativo; as mensagens podem chegar só na reconexão`);
 }
 
+// ============================================================================
+// SAÚDE DA CONEXÃO: detecta quando o WhatsApp para de entregar mensagens a uma conexão "aberta"
+// (o site mostrava "Conectado" e o robô não respondia) e avisa o cliente de verdade.
+// ============================================================================
+const ultimoPacotePorUsuario = new Map();   // userId -> quando chegou a última mensagem (de qualquer conversa)
+const conectadoDesdePorUsuario = new Map(); // userId -> quando a conexão atual abriu
+const forasDaListaSeguidas = new Map();     // userId -> verificações seguidas sem o FinZap na lista de aparelhos
+const reconexaoPorSilencio = new Map();     // userId -> quando já tentamos reconectar por silêncio
+const alertaAtual = new Map();              // userId -> texto do alerta gravado no banco (evita gravar repetido)
+
+const SILENCIO_SUSPEITO_MS = 2 * 60 * 60 * 1000; // 2h sem nenhuma mensagem de nenhuma conversa
+
+// Grava (ou limpa) o aviso que o site mostra. Só grava quando muda.
+async function definirAlertaWhatsApp(userId, texto) {
+  const valor = texto || null;
+  if ((alertaAtual.get(userId) || null) === valor) return;
+  alertaAtual.set(userId, valor);
+  await db.collection('users').doc(userId).set({ whatsapp_alerta: valor }, { merge: true }).catch(() => {});
+}
+
+// Pergunta ao WhatsApp a lista de aparelhos da conta (igual a "Aparelhos conectados" no celular)
+// e diz se ESTA conexão ainda está nela. null = não deu para saber.
+async function aparelhoAindaVinculado(sock) {
+  const meuJid = sock.user?.id;
+  const decod = meuJid ? Baileys.jidDecode(meuJid) : null;
+  if (!decod || typeof decod.device !== 'number') return null;
+  const consulta = new Baileys.USyncQuery().withContext('message').withDeviceProtocol();
+  consulta.withUser(new Baileys.USyncUser().withId(Baileys.jidNormalizedUser(meuJid)));
+  const resultado = await sock.executeUSyncQuery(consulta);
+  const lista = resultado?.list?.[0]?.devices?.deviceList;
+  if (!Array.isArray(lista) || lista.length === 0) return null; // resposta vazia: inconclusivo
+  return lista.some(d => Number(d.id) === decod.device);
+}
+
+async function verificarSaudeDasConexoes() {
+  const agora = Date.now();
+  const horaBR = new Date(agora - 3 * 60 * 60 * 1000).getUTCHours();
+  for (const [userId, sock] of sessions) {
+    try {
+      if (!sock?.user?.id || !conectadoDesdePorUsuario.has(userId)) continue; // ainda conectando
+
+      // 1) O FinZap ainda está na lista de aparelhos da conta?
+      let vinculado = null;
+      try { vinculado = await aparelhoAindaVinculado(sock); } catch (e) { /* consulta falhou: inconclusivo */ }
+      if (vinculado === false) {
+        const n = (forasDaListaSeguidas.get(userId) || 0) + 1;
+        forasDaListaSeguidas.set(userId, n);
+        console.warn(`🩺 ${userId}: o FinZap não aparece na lista de aparelhos da conta (verificação ${n})`);
+        if (n >= 2) {
+          // Confirmado: o WhatsApp não entrega mais nada a esta conexão. Mostra como desconectado, com o motivo.
+          console.warn(`🛑 ${userId}: aparelho desvinculado da conta. Pedindo para gerar um novo QR Code.`);
+          const remoteJid = userJids.get(userId);
+          if (remoteJid) {
+            await enviarMensagemSegura(sock, remoteJid, {
+              text: '⚠️ *O FinZap perdeu o vínculo com o seu WhatsApp.*\nAbra o site do FinZap, vá em *Conexão WhatsApp* e gere um novo QR Code para voltar a lançar por aqui.'
+            }).catch(() => {});
+          }
+          sessions.delete(userId);
+          geracaoSessao.set(userId, (geracaoSessao.get(userId) || 0) + 1);
+          encerrarSocket(sock);
+          forasDaListaSeguidas.delete(userId);
+          await definirAlertaWhatsApp(userId, null);
+          await registrarErroWhatsApp(userId, 'O WhatsApp desvinculou o FinZap da sua conta (ele não aparece mais em "Aparelhos conectados"). Gere um novo QR Code para reconectar.');
+          continue;
+        }
+      } else if (vinculado === true) {
+        forasDaListaSeguidas.delete(userId);
+      }
+
+      // 2) Silêncio longo: nenhuma mensagem de nenhuma conversa há 2h (só entre 7h e 23h)
+      const referencia = Math.max(ultimoPacotePorUsuario.get(userId) || 0, conectadoDesdePorUsuario.get(userId) || 0);
+      const emSilencio = agora - referencia > SILENCIO_SUSPEITO_MS;
+      if (!emSilencio) {
+        reconexaoPorSilencio.delete(userId);
+        await definirAlertaWhatsApp(userId, null);
+      } else if (horaBR >= 7 && horaBR < 23) {
+        if (!reconexaoPorSilencio.has(userId)) {
+          // Primeira vez: tenta reconectar (o WhatsApp entrega o que estiver acumulado)
+          console.warn(`🩺 ${userId}: 2h sem receber mensagens. Reconectando para tentar recuperar.`);
+          reconexaoPorSilencio.set(userId, agora);
+          encerrarSocket(sock); // o evento de "fechou" agenda a reconexão normal
+        } else {
+          await definirAlertaWhatsApp(userId,
+            'Não recebemos nenhuma mensagem do seu WhatsApp nas últimas 2 horas. Se o robô não estiver respondendo, clique em "Desconectar Aparelho" e gere um novo QR Code.');
+        }
+      }
+    } catch (e) {
+      console.error(`Erro ao verificar a saúde da conexão de ${userId}:`, e);
+    }
+  }
+}
+setInterval(() => verificarSaudeDasConexoes(), 10 * 60 * 1000).unref();
+
 // Diagnóstico: quantas mensagens (de qualquer conversa) cada conexão recebeu no último minuto.
 // Mostra se o WhatsApp está entregando algo à conexão, sem registrar nada das mensagens.
 const eventosPorUsuario = new Map(); // userId -> { notify, append, outros, brutos, brutosAtrasados }
@@ -261,6 +354,9 @@ const contarPacoteBruto = (userId, node) => {
   const c = contadorDe(userId);
   c.brutos += 1;
   if (node?.attrs?.offline) c.brutosAtrasados += 1;
+  // Chegou mensagem: a conexão está saudável (limpa o aviso de silêncio, se houver)
+  ultimoPacotePorUsuario.set(userId, Date.now());
+  if (alertaAtual.get(userId)) definirAlertaWhatsApp(userId, null);
 };
 setInterval(() => {
   for (const [userId, c] of eventosPorUsuario) {
@@ -740,7 +836,8 @@ app.post(['/conectar', '/whatsapp/iniciar'], autenticarUsuario, limiteConexaoWpp
     }
 
     limparPastaSessaoLocal(userId);
-    await db.collection('users').doc(userId).set({ whatsapp_erro: null, whatsapp_qrcode: null, whatsapp_qr_em: null }, { merge: true }).catch(() => {});
+    alertaAtual.delete(userId);
+    await db.collection('users').doc(userId).set({ whatsapp_erro: null, whatsapp_qrcode: null, whatsapp_qr_em: null, whatsapp_alerta: null }, { merge: true }).catch(() => {});
     startWhatsAppForUser(userId, true);
     res.json({ ok: true, message: 'Gerando novo QR Code...' });
   } catch (err) {
@@ -762,11 +859,13 @@ app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteCon
   }
 
   limparPastaSessaoLocal(userId);
+  alertaAtual.delete(userId);
 
   await db.collection('users').doc(userId).set({
     whatsapp_status: 'DISCONNECTED',
     whatsapp_qrcode: null,
-    whatsapp_erro: null
+    whatsapp_erro: null,
+    whatsapp_alerta: null
   }, { merge: true }).catch(() => {});
 
   res.json({ ok: true });
@@ -853,6 +952,8 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         tentativas405.delete(userId);
         console.log(`✅ WhatsApp CONECTADO para: ${userId} (${meJid})`);
 
+        conectadoDesdePorUsuario.set(userId, Date.now());
+
         // Garante que o WhatsApp trate esta conexão como ATIVA (senão ele só entrega as mensagens na próxima reconexão)
         garantirModoAtivo(sock, userId);
         if (sock._manterAtivo) clearInterval(sock._manterAtivo);
@@ -864,6 +965,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 
       if (connection === 'close') {
         if (sock._manterAtivo) clearInterval(sock._manterAtivo);
+        if (sessions.get(userId) === sock) conectadoDesdePorUsuario.delete(userId);
         // Servidor sendo desligado no deploy: a conexão foi fechada por nós; não mexe no banco nem reconecta
         if (servidorEncerrando) return;
         // Conexão antiga ou substituída (ex.: o usuário pediu um novo QR): ignora, quem vale é a atual

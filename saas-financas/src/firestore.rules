@@ -22,7 +22,8 @@ service cloud.firestore {
         'whatsapp_jid',
         'ultimo_alerta_data',
         'ultimo_resumo_semanal',
-        'recorrencias_lancadas'
+        'recorrencias_lancadas',
+        'whatsapp_alerta'
       ];
     }
 
