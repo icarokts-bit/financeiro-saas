@@ -209,6 +209,19 @@ const encerrarSocket = (sock) => {
 
 const sessions = new Map();
 const userJids = new Map();
+
+// Mensagens entregues atrasadas pelo WhatsApp ("append") só são processadas se forem destas últimas horas:
+// depois de muito tempo fora do ar, comandos velhos não são reexecutados
+const JANELA_MENSAGEM_ATRASADA_MS = 12 * 60 * 60 * 1000;
+
+// IDs das mensagens já processadas (evita processar a mesma duas vezes). Guarda as 2.000 mais recentes.
+const mensagensJaProcessadas = new Set();
+const lembrarMensagemProcessada = (id) => {
+  mensagensJaProcessadas.add(id);
+  if (mensagensJaProcessadas.size > 2000) {
+    mensagensJaProcessadas.delete(mensagensJaProcessadas.values().next().value);
+  }
+};
 const sentMessagesCache = new Map();
 
 const tentativasReconexao = new Map(); // userId -> tentativas seguidas sem conseguir abrir a conexão
@@ -858,7 +871,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       }
     };
 
-    // Diagnóstico: cada mensagem recebida aparece no log com o motivo, se for ignorada
+    // Diagnóstico: cada mensagem da conversa "Você mesmo" aparece no log com o motivo, se for ignorada
     // (nunca grava o texto da mensagem, só o tamanho)
     const tratarUmaMensagem = async (msg, type) => {
       const remoteJid = msg?.key?.remoteJid || '';
@@ -866,7 +879,31 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       const ignorar = (motivo) => console.log(`📩 ${userId}: mensagem ignorada (${motivo}) [type=${type}, conversa=@${tipoConversa}, fromMe=${!!msg?.key?.fromMe}]`);
 
       if (remoteJid.endsWith('@g.us') || remoteJid.includes('broadcast') || remoteJid.includes('newsletter')) return; // grupos/status: sem log
-      if (type !== 'notify') return ignorar('não é mensagem nova');
+
+      // O robô só responde na conversa "Você mesmo": conversas com outras pessoas saem aqui, sem log
+      const meuNumero = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
+      const meuLid = (sock.user?.lid || state.creds?.me?.lid || '').split(':')[0].split('@')[0];
+      const destinoNumero = remoteJid.split(':')[0].split('@')[0];
+      // Só segue com CERTEZA de que é a conversa consigo mesmo (pelo número ou pelo LID)
+      const ehConversaComigo =
+        (remoteJid.endsWith('@s.whatsapp.net') && !!meuNumero && destinoNumero === meuNumero) ||
+        (remoteJid.endsWith('@lid') && !!meuLid && destinoNumero === meuLid);
+      if (!ehConversaComigo) return;
+
+      // "notify" = entregue na hora. "append" = entregue ATRASADA pelo WhatsApp (ele segurou enquanto achava que este
+      // aparelho estava fora do ar e entregou na reconexão) ou cópia de uma mensagem que o próprio robô enviou.
+      // Antes o "append" era sempre descartado, e mensagens enviadas nesses momentos ficavam sem resposta.
+      const idMsg = msg.key?.id;
+      if (type === 'append') {
+        if (idMsg && sentMessagesCache.has(idMsg)) return; // resposta do próprio robô
+        const tsMs = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) * 1000;
+        if (!tsMs || Date.now() - tsMs > JANELA_MENSAGEM_ATRASADA_MS) return ignorar('entregue atrasada, mas é antiga demais');
+      } else if (type !== 'notify') {
+        return ignorar('tipo de entrega desconhecido');
+      }
+      // A mesma mensagem nunca é processada duas vezes (pode chegar como notify e depois como append)
+      if (idMsg && mensagensJaProcessadas.has(idMsg)) return;
+
       if (!msg.message) {
         // Sem conteúdo = o WhatsApp não conseguiu descriptografar para este aparelho conectado
         return ignorar(`sem conteúdo${msg.messageStubType ? `, stub ${msg.messageStubType}` : ''}${msg.messageStubParameters?.length ? `: ${msg.messageStubParameters.join(' ')}` : ''}`);
@@ -903,21 +940,8 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         texto.startsWith('🤔')
       ) return; // resposta do próprio robô: sem log, para não poluir
 
-      const meuNumero = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
-      const meuLid = (sock.user?.lid || state.creds?.me?.lid || '').split(':')[0].split('@')[0];
-      const destinoNumero = remoteJid.split(':')[0].split('@')[0];
-
-      const isChatComOutraPessoa = remoteJid.endsWith('@s.whatsapp.net') && meuNumero && destinoNumero !== meuNumero;
-      const isOutroLid = remoteJid.endsWith('@lid') && meuLid && destinoNumero !== meuLid;
-
-      if (isChatComOutraPessoa || isOutroLid) {
-        // Conversa com outra pessoa: o robô só responde na conversa "Você mesmo".
-        // Só registra quando foi VOCÊ que mandou (ajuda a ver se a conversa "Você mesmo" está sendo reconhecida).
-        if (msg.key.fromMe) ignorar(`não é a conversa "Você mesmo" (meuNumero=${meuNumero ? 'ok' : 'vazio'}, meuLid=${meuLid ? 'ok' : 'vazio'})`);
-        return;
-      }
-
-      console.log(`📩 ${userId}: mensagem recebida na conversa com você mesmo (${texto.length} caracteres, conversa=@${tipoConversa}) — processando`);
+      if (idMsg) lembrarMensagemProcessada(idMsg);
+      console.log(`📩 ${userId}: mensagem recebida na conversa com você mesmo (${texto.length} caracteres, conversa=@${tipoConversa}${type === 'append' ? ', entregue atrasada pelo WhatsApp' : ''}) — processando`);
       userJids.set(userId, remoteJid);
 
       // Muitas mensagens em um minuto: ignora o excesso e avisa uma única vez
