@@ -1904,18 +1904,27 @@ function extrairDataVencimento(texto) {
   return null;
 }
 
+// Regras aprendidas ficam em memória por 10 minutos: antes eram lidas INTEIRAS do banco a cada item lançado
+const cacheRegras = new Map(); // userId -> { em, regras: Map(termo -> { categoria, subcategoria }) }
+const CACHE_REGRAS_MS = 10 * 60 * 1000;
+async function obterRegrasAprendidas(userId) {
+  const c = cacheRegras.get(userId);
+  if (c && Date.now() - c.em < CACHE_REGRAS_MS) return c.regras;
+  const snap = await db.collection('users').doc(userId).collection('regras_aprendidas').get();
+  const regras = new Map();
+  snap.docs.forEach(d => { const r = d.data(); if (r.termo) regras.set(r.termo, { categoria: r.categoria, subcategoria: r.subcategoria }); });
+  cacheRegras.set(userId, { em: Date.now(), regras });
+  return regras;
+}
+
 async function consultarRegraAprendida(userId, descricaoItem) {
   try {
     const descLimpa = semAcento(descricaoItem).trim();
-    const regrasSnap = await db.collection('users').doc(userId).collection('regras_aprendidas').get();
-    
-    for (const docRegra of regrasSnap.docs) {
-      const data = docRegra.data();
-      if (descLimpa.includes(semAcento(data.termo))) {
-        return { categoria: data.categoria, subcategoria: data.subcategoria };
-      }
+    const regras = await obterRegrasAprendidas(userId);
+    for (const [termo, regra] of regras) {
+      if (descLimpa.includes(semAcento(termo))) return { ...regra };
     }
-  } catch (e) {}
+  } catch (e) { /* sem regra */ }
   return null;
 }
 
@@ -1923,6 +1932,11 @@ async function salvarRegraAprendida(userId, termo, categoria, subcategoria) {
   try {
     const termoLimpo = semAcento(termo).trim();
     if (!termoLimpo || termoLimpo.length < 2) return;
+    // Só grava se a regra mudou (antes regravava a cada lançamento)
+    const regras = await obterRegrasAprendidas(userId);
+    const atual = regras.get(termoLimpo);
+    if (atual && atual.categoria === categoria && atual.subcategoria === subcategoria) return;
+    regras.set(termoLimpo, { categoria, subcategoria });
     await db.collection('users').doc(userId).collection('regras_aprendidas').doc(termoLimpo).set({
       termo: termoLimpo,
       categoria,
@@ -2022,12 +2036,33 @@ function classificarCategoriaESubcategoria(pLimpo, isReceita, categorias, subcat
 // ============================================================================
 // 5. GRAVAÇÃO NO FIRESTORE COM GRUPO DE PARCELAS E DATAS AVANÇADAS
 // ============================================================================
+// Lê só o que os avisos depois do lançamento precisam (antes lia o histórico INTEIRO a cada lançamento):
+//   - o mês do lançamento: orçamento da categoria
+//   - deste mês em diante: limite comprometido do cartão (só se houver compra no crédito)
+//   - as transações do banco usado: saldo da conta (o 1º banco também recebe os lançamentos sem banco)
+async function carregarTransacoesParaAvisos(userId, itens, bancos, anoMesPadrao) {
+  const ref = db.collection('users').doc(userId).collection('transacoes');
+  const consultas = [ref.where('anoMes', '==', anoMesPadrao).get()];
+  if (itens.some(i => i.metodo === 'CREDITO')) consultas.push(ref.where('anoMes', '>=', anoMesPadrao).get());
+  const bancosUsados = new Set(itens.filter(i => i.metodo !== 'CREDITO' && i.banco_nome).map(i => semAcento(i.banco_nome)));
+  bancos.forEach((b, idx) => {
+    if (!bancosUsados.has(semAcento(b.nome))) return;
+    consultas.push(ref.where('banco_nome', '==', b.nome).get());
+    if (idx === 0) consultas.push(ref.where('banco_nome', '==', null).get()); // lançamentos sem banco contam no 1º
+  });
+  const vistos = new Map();
+  for (const snap of await Promise.all(consultas)) {
+    snap.docs.forEach(d => vistos.set(d.id, d.data()));
+  }
+  return [...vistos.values()];
+}
+
+// ============================================================================
 async function gravarItensNoBanco(userId, itens, cartoes, bancos, orcamentos, anoMesPadrao, textoOriginal) {
   const hojeStr = hojeBR();
   let respostas = [];
 
-  const snapAll = await db.collection('users').doc(userId).collection('transacoes').get();
-  const todasTransacoes = snapAll.docs.map(d => d.data());
+  const todasTransacoes = await carregarTransacoesParaAvisos(userId, itens, bancos, anoMesPadrao);
 
   for (const item of itens) {
     const parcelasTotal = item.parcelasTotal || 1;
@@ -2646,11 +2681,19 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       }
     }
 
-    const snapMesGeral = await db.collection('users').doc(userId).collection('transacoes').where('anoMes', '==', anoMesAtual).get();
-    const transacoesFiltradas = snapMesGeral.docs.map(d => d.data());
+    // Transações do mês: só lidas quando a mensagem é uma pergunta que precisa delas (antes, em TODA mensagem)
+    let cacheTransacoesDoMes = null;
+    const transacoesDoMes = async () => {
+      if (!cacheTransacoesDoMes) {
+        const snap = await db.collection('users').doc(userId).collection('transacoes').where('anoMes', '==', anoMesAtual).get();
+        cacheTransacoesDoMes = snap.docs.map(d => d.data());
+      }
+      return cacheTransacoesDoMes;
+    };
 
     if (/proxima|proximas|5 dias/i.test(txtLimpo) && /conta|vencimento|vencer/i.test(txtLimpo)) {
-      const snapAll = await db.collection('users').doc(userId).collection('transacoes').get();
+      // Só as contas em aberto (antes lia o histórico inteiro)
+      const snapAll = await db.collection('users').doc(userId).collection('transacoes').where('pago', '==', false).get();
       const hojeZero = new Date(hojeStr + 'T00:00:00');
       const limite5 = new Date(hojeZero.getTime() + 5 * 24 * 60 * 60 * 1000);
       const prox = snapAll.docs.map(d => d.data()).filter(t => t.pago === false && t.data_vencimento && new Date(t.data_vencimento + 'T00:00:00') <= limite5);
@@ -2660,7 +2703,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
     }
 
     if (/contas a vencer|contas em aberto/i.test(txtLimpo)) {
-      const abertas = transacoesFiltradas.filter(t => t.anoMes === anoMesAtual && t.pago === false);
+      const abertas = (await transacoesDoMes()).filter(t => t.anoMes === anoMesAtual && t.pago === false);
       const linhas = abertas.map(t => `• *${t.descricao}*: R$ ${Number(t.valor).toFixed(2)} (Vence: ${formatarDataBR(t.data_vencimento)})`).join('\n');
       await enviarMensagemSegura(sock, remoteJid, { text: `📅 *Contas em Aberto*\n\n${linhas || 'Nenhuma conta em aberto.'}` });
       return;
@@ -2704,7 +2747,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       const anoMesConsulta = passado ? mesAnterior(anoMesAtual) : anoMesAtual;
       const transConsulta = passado
         ? (await db.collection('users').doc(userId).collection('transacoes').where('anoMes', '==', anoMesConsulta).get()).docs.map(d => d.data())
-        : transacoesFiltradas;
+        : await transacoesDoMes();
       await enviarMensagemSegura(sock, remoteJid, {
         text: responderGastos({ txtLimpo, transacoes: transConsulta, anoMes: anoMesConsulta })
       });
@@ -2715,7 +2758,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
     const isPergunta = /\?|quanto|qual|resumo|saldo|saldos|fatura|limite/i.test(txtLimpo) &&
       (semNumero || !/gastei|comprei|paguei|recebi|vence/i.test(txtLimpo));
     if (isPergunta) {
-      const transMes = transacoesFiltradas;
+      const transMes = await transacoesDoMes();
       const rec = transMes.filter(t => t.tipo === 'RECEITA' && t.pago !== false && t.metodo !== 'TRANSFERENCIA').reduce((a, b) => a + Number(b.valor || 0), 0);
       const desp = transMes.filter(ehGastoDoMes).reduce((a, b) => a + Number(b.valor || 0), 0);
       const resultadoFinal = rec - desp;
