@@ -11,6 +11,7 @@ import {
   Trash2, BellRing, Zap, ArrowRightLeft, Plus, MessageSquare, Send, X, PiggyBank
 } from 'lucide-react';
 import Onboarding from './Onboarding.jsx';
+import ExcluirConta from './ExcluirConta.jsx';
 import {
   PieChart, Pie, Cell, Tooltip, ResponsiveContainer, BarChart, Bar, XAxis, YAxis
 } from 'recharts';
@@ -381,6 +382,15 @@ export default function App() {
 
   const isMaster = user?.email?.toLowerCase() === MASTER_EMAIL.toLowerCase();
   const abrirSuporte = () => abrirSuporteFinZap(user?.email);
+  const [mostrarExcluirConta, setMostrarExcluirConta] = useState(false);
+  const janelaExcluirConta = mostrarExcluirConta && (
+    <ExcluirConta chamarApi={chamarApi} onFechar={() => setMostrarExcluirConta(false)} />
+  );
+  const botaoExcluirConta = !isMaster && (
+    <button type="button" onClick={() => setMostrarExcluirConta(true)} className="text-[11px] text-slate-500 hover:text-rose-400 hover:underline">
+      Excluir minha conta
+    </button>
+  );
 
   // Primeiro acesso: o servidor cria o teste grátis. Se falhar (servidor fora do ar, limite de
   // tentativas...), mostra o motivo e um botão para tentar de novo, em vez de travar em "Verificando licença..."
@@ -1966,7 +1976,9 @@ export default function App() {
             ) : <button onClick={assinarPlanoPro} disabled={gerandoPix} className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3.5 rounded-xl flex items-center justify-center gap-2 transition">{gerandoPix ? <RefreshCw className="w-5 h-5 animate-spin" /> : 'Assinar com PIX'}</button>}
             <button onClick={handleLogout} className="mt-6 text-xs text-rose-400 hover:underline">Sair da conta</button>
             <div className="mt-4"><LinksLegais comSuporte emailUsuario={user?.email} /></div>
+            <div className="mt-3">{botaoExcluirConta}</div>
           </div>
+          {janelaExcluirConta}
         </div>
       );
     }
@@ -2160,7 +2172,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col md:flex-row font-sans selection:bg-emerald-500 selection:text-slate-950">
-      
+      {janelaExcluirConta}
+
       {/* CADASTRO GUIADO NO PRIMEIRO ACESSO */}
       {onboardingAtivo && (
         <Onboarding
@@ -2610,6 +2623,7 @@ export default function App() {
             <LogOut className="w-3.5 h-3.5" /> Sair do Sistema
           </button>
           <LinksLegais />
+          <div className="text-center">{botaoExcluirConta}</div>
         </div>
       </aside>
 

@@ -143,6 +143,7 @@ const limiteAdmin = limitar({ janelaMs: 60 * 1000, max: 30, porUsuario: true });
 const limiteCobranca = limitar({ janelaMs: 60 * 60 * 1000, max: 5, porUsuario: true, mensagem: 'Você já gerou várias cobranças. Aguarde um pouco antes de gerar outra.' });
 const limiteConexaoWpp = limitar({ janelaMs: 10 * 60 * 1000, max: 6, porUsuario: true, mensagem: 'Você pediu QR Code vezes demais. Aguarde alguns minutos e tente de novo.' });
 const limiteTesteAlerta = limitar({ janelaMs: 10 * 60 * 1000, max: 3, porUsuario: true, mensagem: 'Muitos testes de alerta seguidos. Aguarde alguns minutos.' });
+const limiteExcluirConta = limitar({ janelaMs: 60 * 60 * 1000, max: 5, porUsuario: true, mensagem: 'Muitas tentativas de exclusão. Aguarde um pouco e tente de novo.' });
 const limiteWebhook = limitar({ janelaMs: 60 * 1000, max: 600 });
 const limiteInterno = limitar({ janelaMs: 60 * 1000, max: 10 });
 
@@ -180,6 +181,7 @@ const autenticarUsuario = async (req, res, next) => {
     const decodificado = await admin.auth().verifyIdToken(token);
     req.uid = decodificado.uid;
     req.userEmail = decodificado.email || null;
+    req.authTime = Number(decodificado.auth_time) || 0; // quando a pessoa digitou a senha pela última vez (segundos)
     next();
   } catch (e) {
     falhasLogin.consumir(chaveIp);
@@ -377,6 +379,7 @@ const sentMessagesCache = new Map();
 
 const tentativasReconexao = new Map(); // userId -> tentativas seguidas sem conseguir abrir a conexão
 const tentativas405 = new Map();       // userId -> vezes que o WhatsApp recusou a versão (erro 405)
+const contasSendoExcluidas = new Set(); // userIds em exclusão/excluídos: o robô ignora e não grava nada
 const geracaoSessao = new Map();       // userId -> número que muda quando o usuário pede nova conexão/desconexão
 
 // Versão do WhatsApp Web usada na conexão. O WhatsApp recusa (erro 405) versões antigas, e a lista do
@@ -621,6 +624,11 @@ const temAcessoAtivo = (dados) => {
   return !!ate && ate.getTime() > Date.now();
 };
 
+// Código fixo do e-mail (SHA-256): identifica "este e-mail já teve conta" sem guardar o e-mail em si
+function chaveDoEmail(email) {
+  return crypto.createHash('sha256').update(String(email).trim().toLowerCase()).digest('hex');
+}
+
 const verificarAcessoAtivo = async (userId) => {
   const snap = await db.collection('users').doc(userId).get();
   return snap.exists && temAcessoAtivo(snap.data());
@@ -649,6 +657,13 @@ app.post('/conta/iniciar', autenticarUsuario, limiteConta, async (req, res) => {
       if (validade.getTime() > Date.now()) {
         status = 'ATIVO';
         acessoAte = validade;
+      }
+    } else if (req.userEmail) {
+      // E-mail de uma conta que já foi excluída: a conta nova nasce sem teste grátis (vai direto para assinar)
+      const excluida = await db.collection('contas_excluidas').doc(chaveDoEmail(req.userEmail)).get();
+      if (excluida.exists && excluida.data()?.teste_usado) {
+        status = 'EXPIRADO';
+        acessoAte = new Date();
       }
     }
 
@@ -846,9 +861,8 @@ app.post(['/conectar', '/whatsapp/iniciar'], autenticarUsuario, limiteConexaoWpp
   }
 });
 
-app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteConexaoWpp, async (req, res) => {
-  const userId = req.uid;
-
+// Desliga o WhatsApp do usuário: sai do aparelho, apaga a sessão do volume e esquece o que estava na memória
+async function desligarWhatsAppDoUsuario(userId) {
   const sock = sessions.get(userId);
   sessions.delete(userId);
   geracaoSessao.set(userId, (geracaoSessao.get(userId) || 0) + 1);
@@ -860,6 +874,11 @@ app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteCon
 
   limparPastaSessaoLocal(userId);
   alertaAtual.delete(userId);
+}
+
+app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteConexaoWpp, async (req, res) => {
+  const userId = req.uid;
+  await desligarWhatsAppDoUsuario(userId);
 
   await db.collection('users').doc(userId).set({
     whatsapp_status: 'DISCONNECTED',
@@ -869,6 +888,53 @@ app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteCon
   }, { merge: true }).catch(() => {});
 
   res.json({ ok: true });
+});
+
+// Exclusão da conta (direito do titular — LGPD art. 18). Apaga o WhatsApp conectado, todos os dados
+// do Firestore (conta + lançamentos + regras) e o login. Fica guardado só um código (hash) do e-mail,
+// que não permite descobrir o e-mail, para a mesma pessoa não ganhar outro teste grátis recriando a conta.
+const MAX_IDADE_LOGIN_PARA_EXCLUIR_S = 10 * 60;
+
+app.post('/conta/excluir', autenticarUsuario, limiteExcluirConta, async (req, res) => {
+  const userId = req.uid;
+  if (ehContaMaster(req)) {
+    return res.status(403).json({ error: 'A conta master não pode ser excluída pelo site.' });
+  }
+  // Exige senha digitada há pouco: um token antigo (celular esquecido logado) não basta para apagar tudo
+  if (!req.authTime || Date.now() / 1000 - req.authTime > MAX_IDADE_LOGIN_PARA_EXCLUIR_S) {
+    return res.status(401).json({ error: 'Por segurança, confirme sua senha de novo.', reautenticar: true });
+  }
+  if (contasSendoExcluidas.has(userId)) {
+    return res.status(409).json({ error: 'A exclusão desta conta já está em andamento.' });
+  }
+
+  contasSendoExcluidas.add(userId);
+  try {
+    await desligarWhatsAppDoUsuario(userId);
+
+    if (req.userEmail) {
+      await db.collection('contas_excluidas').doc(chaveDoEmail(req.userEmail)).set({
+        teste_usado: true,
+        excluida_em: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    }
+
+    await db.recursiveDelete(db.collection('users').doc(userId));
+    await admin.auth().deleteUser(userId).catch((e) => {
+      if (e?.code !== 'auth/user-not-found') throw e;
+    });
+
+    for (const mapa of [userJids, ultimoPacotePorUsuario, conectadoDesdePorUsuario, forasDaListaSeguidas,
+      reconexaoPorSilencio, eventosPorUsuario, cacheRegras]) {
+      mapa.delete(userId);
+    }
+    console.log(`🗑️ Conta excluída a pedido do usuário: ${userId}`);
+    res.json({ ok: true });
+  } catch (error) {
+    contasSendoExcluidas.delete(userId);
+    console.error(`❌ Erro ao excluir a conta ${userId}:`, error);
+    res.status(500).json({ error: 'Não foi possível excluir a conta agora. Tente de novo ou fale com o suporte.' });
+  }
 });
 
 // ============================================================================
@@ -915,6 +981,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
+      if (contasSendoExcluidas.has(userId)) return; // conta apagada: não grava mais nada no banco
       try {
         await tratarMudancaConexao(update);
       } catch (e) {
@@ -1044,6 +1111,7 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 
     sock.ev.on('messages.upsert', async (evento) => {
       contarEventoRecebido(userId, evento);
+      if (contasSendoExcluidas.has(userId)) return;
       try {
         await tratarMensagemRecebida(evento);
       } catch (e) {
