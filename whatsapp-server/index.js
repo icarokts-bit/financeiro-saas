@@ -360,11 +360,29 @@ const acharValorNoTexto = (texto) => {
   for (const m of String(texto || '').matchAll(/\d+(?:\.\d{1,2})?/g)) {
     const depois = texto.slice(m.index + m[0].length);
     if (/^\d/.test(depois)) continue;
+    // Número grudado numa palavra ("C6", "Nubank2") é parte do nome, não valor
+    if (m.index > 0 && /[a-zA-ZÀ-ÿ]/.test(texto[m.index - 1])) continue;
     if (/^\s*(?:x\b|vezes\b|parcelas?\b)/i.test(depois)) continue;
     return m;
   }
   return null;
 };
+
+// "transferi 4500 do C6 Bank para Aplicação C6" -> { valor: 4500, origem: 'C6 Bank', destino: 'Aplicação C6' }.
+// Separa o texto no "para/pro/pra": a conta de ORIGEM é a citada antes, a de DESTINO a citada depois.
+// Reconhece pelo nome inteiro ou por parte dele ("c6", "aplicação"), sem depender de espaços exatos.
+function interpretarTransferencia(textoUsuario, bancos) {
+  const valorMatch = acharValorNoTexto(normalizarValoresBR(textoUsuario));
+  const valor = valorMatch ? parseFloat(valorMatch[0]) : 0;
+  const limpo = semAcento(textoUsuario).replace(/\s+/g, ' ').trim();
+  const partes = limpo.split(/\s(?:para|pro|pra)\s/);
+  if (partes.length < 2) return { valor, origem: null, destino: null };
+  const antes = partes[0];
+  const depois = partes.slice(1).join(' ');
+  const origem = acharPorNome(antes, bancos, true).item?.nome || null;
+  const destino = acharPorNome(depois, bancos, true).item?.nome || null;
+  return { valor, origem, destino };
+}
 
 const formatarDataBR = (isoDate) => {
   if (!isoDate || !isoDate.includes('-')) return isoDate || '';
@@ -2104,6 +2122,7 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
     const subcategorias = userData.subcategorias || {};
     const orcamentos = userData.orcamentos || {};
     const pendente = userData.pendente_pagamento || null;
+    const bancosDoUsuario = Array.isArray(userData.bancos) ? userData.bancos : [];
 
     const txtLimpo = semAcento(textoUsuario).trim().toLowerCase();
     const hoje = new Date();
@@ -2254,13 +2273,12 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
             return;
           }
 
-          // Resposta sem número que não deu para entender: pergunta de novo em vez de ficar em silêncio
-          if (!/\d/.test(txtLimpo)) {
-            await enviarMensagemSegura(sock, remoteJid, {
-              text: `🤔 Não entendi a forma de pagamento. Responda com *Pix*, *Débito*, *Dinheiro* ou o nome do cartão (*${cartoes.map(c => c.nome).join(', ')}*).`
-            });
-            return;
-          }
+          // Resposta que não deu para entender: pergunta de novo (antes, se tivesse um número, como o 6 de "C6",
+          // saía da pergunta e virava um lançamento novo)
+          await enviarMensagemSegura(sock, remoteJid, {
+            text: `🤔 Não entendi a forma de pagamento. Responda com *Pix*, *Débito*, *Dinheiro* ou o nome do cartão (*${cartoes.map(c => c.nome).join(', ')}*). Para desistir, envie *cancelar*.`
+          });
+          return;
         } else if (pendente.etapa === 'BANCO') {
           // Reconhece o banco por parte do nome ("c6"); com um banco só, é ele; com vários e sem acertar, pergunta de novo
           const bEnc = acharPorNome(txtLimpo, bancos, true).item || (bancos.length === 1 ? bancos[0] : null);
@@ -2271,12 +2289,14 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
             return;
           }
 
-          if (bancos.length > 1 && !/\d/.test(txtLimpo)) {
-            await enviarMensagemSegura(sock, remoteJid, {
-              text: `🤔 Não reconheci o banco. Responda com: *${bancos.map(b => b.nome).join(', ')}*.`
-            });
-            return;
-          }
+          // Não reconheceu (ou citou mais de uma conta): pergunta de novo
+          const citouVarias = acharPorNome(txtLimpo, bancos, true).ambiguo;
+          await enviarMensagemSegura(sock, remoteJid, {
+            text: citouVarias
+              ? `🤔 Responda com o nome de *uma* conta só: *${bancos.map(b => b.nome).join(', ')}*.`
+              : `🤔 Não reconheci o banco. Responda com: *${bancos.map(b => b.nome).join(', ')}*. Para desistir, envie *cancelar*.`
+          });
+          return;
         } else if (pendente.etapa === 'CATEGORIA') {
           const itemAlvo = itensAtualizados[0];
           const classif = classificarCategoriaESubcategoria(txtLimpo, false, categorias, subcategorias);
@@ -2365,25 +2385,24 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
     }
 
     // Transferência entre contas
-    if (/transferir|transferencia|transferi|passei.*para/i.test(txtLimpo)) {
-      const matchVal = acharValorNoTexto(normalizarValoresBR(textoUsuario));
-      if (matchVal) {
-        const valorTransf = parseFloat(matchVal[0]);
-        let bancoOrigem = null;
-        let bancoDestino = null;
-
-        for (const b of bancos) {
-          const nomeB = semAcento(b.nome);
-          if (new RegExp(`(?:do|da|de)\\s+${nomeB}`, 'i').test(txtLimpo)) bancoOrigem = b.nome;
-          if (new RegExp(`(?:para|pro|pra|no|na)\\s+${nomeB}`, 'i').test(txtLimpo)) bancoDestino = b.nome;
-        }
-
-        if (!bancoOrigem || !bancoDestino) {
-          const encontrados = bancos.filter(b => txtLimpo.includes(semAcento(b.nome).toLowerCase()));
-          if (encontrados.length >= 2) { bancoOrigem = encontrados[0].nome; bancoDestino = encontrados[1].nome; }
-        }
-
-        if (bancoOrigem && bancoDestino && valorTransf > 0) {
+    const palavraDeTransferencia = /\b(transferir|transferencia|transferi|transf)\b/i.test(txtLimpo);
+    if (palavraDeTransferencia || /\b(passei|movi|mandei)\b.*\b(para|pro|pra)\b/i.test(txtLimpo)) {
+      const { valor: valorTransf, origem: bancoOrigem, destino: bancoDestino } = interpretarTransferencia(textoUsuario, bancosDoUsuario);
+      if (valorTransf > 0) {
+        // Sem a palavra "transferência" (ex.: "passei no mercado...") e sem nenhuma conta: segue como lançamento comum
+        const reconheceuAlgo = bancoOrigem || bancoDestino || palavraDeTransferencia;
+        if (!reconheceuAlgo) {
+          // não é transferência
+        } else if (!bancoOrigem || !bancoDestino || bancoOrigem === bancoDestino) {
+          // Faltou reconhecer uma das contas: explica o formato em vez de virar um lançamento comum
+          const lista = bancosDoUsuario.map(b => b.nome).join(', ') || 'nenhuma conta cadastrada';
+          await enviarMensagemSegura(sock, remoteJid, {
+            text: `🔄 *Não reconheci as duas contas da transferência.*\n` +
+                  `Escreva assim: *transferi ${valorTransf} do ${bancosDoUsuario[0]?.nome || 'Banco A'} para ${bancosDoUsuario[1]?.nome || 'Banco B'}*\n\n` +
+                  `Suas contas: ${lista}`
+          });
+          return;
+        } else {
           await db.collection('users').doc(userId).collection('transacoes').add({
             descricao: `Transferência enviada para ${bancoDestino}`,
             valor: valorTransf,
