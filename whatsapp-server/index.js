@@ -214,6 +214,32 @@ const userJids = new Map();
 // depois de muito tempo fora do ar, comandos velhos não são reexecutados
 const JANELA_MENSAGEM_ATRASADA_MS = 12 * 60 * 60 * 1000;
 
+// "Modo ativo": o mesmo aviso que o WhatsApp Web e a própria biblioteca mandam ao conectar (iq xmlns="passive" → active).
+// Sem ele, o WhatsApp trata o aparelho como PASSIVO e não entrega mensagens em tempo real, só na próxima reconexão.
+// A biblioteca envia uma vez ao conectar; se essa tentativa falha (vimos consultas iniciais dando "Timed Out"),
+// a conexão fica "surda". Aqui reenviamos com novas tentativas e a cada 10 minutos.
+const avisarModoAtivo = (sock) => sock.query({
+  tag: 'iq',
+  attrs: { to: '@s.whatsapp.net', xmlns: 'passive', type: 'set' },
+  content: [{ tag: 'active', attrs: {} }]
+}, 20000); // no máximo 20s por tentativa
+
+async function garantirModoAtivo(sock, userId) {
+  const esperas = [3000, 15000, 45000];
+  for (let i = 0; i < esperas.length; i++) {
+    await new Promise(r => setTimeout(r, esperas[i]));
+    if (sessions.get(userId) !== sock) return; // conexão já foi substituída
+    try {
+      await avisarModoAtivo(sock);
+      console.log(`🟢 ${userId}: WhatsApp confirmou o modo ativo (entrega em tempo real)`);
+      return;
+    } catch (e) {
+      console.warn(`⚠️ ${userId}: tentativa ${i + 1} de ativar o modo ativo falhou (${e?.message || e})`);
+    }
+  }
+  console.warn(`⚠️ ${userId}: não foi possível confirmar o modo ativo; as mensagens podem chegar só na reconexão`);
+}
+
 // Diagnóstico: quantas mensagens (de qualquer conversa) cada conexão recebeu no último minuto.
 // Mostra se o WhatsApp está entregando algo à conexão, sem registrar nada das mensagens.
 const eventosPorUsuario = new Map(); // userId -> { notify, append, outros, brutos, brutosAtrasados }
@@ -826,9 +852,18 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         tentativasReconexao.delete(userId);
         tentativas405.delete(userId);
         console.log(`✅ WhatsApp CONECTADO para: ${userId} (${meJid})`);
+
+        // Garante que o WhatsApp trate esta conexão como ATIVA (senão ele só entrega as mensagens na próxima reconexão)
+        garantirModoAtivo(sock, userId);
+        if (sock._manterAtivo) clearInterval(sock._manterAtivo);
+        sock._manterAtivo = setInterval(() => {
+          if (sessions.get(userId) !== sock) return clearInterval(sock._manterAtivo);
+          avisarModoAtivo(sock).catch(e => console.warn(`⚠️ ${userId}: falha ao reafirmar modo ativo (${e?.message || e})`));
+        }, 10 * 60 * 1000);
       }
 
       if (connection === 'close') {
+        if (sock._manterAtivo) clearInterval(sock._manterAtivo);
         // Servidor sendo desligado no deploy: a conexão foi fechada por nós; não mexe no banco nem reconecta
         if (servidorEncerrando) return;
         // Conexão antiga ou substituída (ex.: o usuário pediu um novo QR): ignora, quem vale é a atual
