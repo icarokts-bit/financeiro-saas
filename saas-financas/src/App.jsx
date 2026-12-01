@@ -163,6 +163,38 @@ const tentarSalvar = async (acao) => {
 // mas não é uma despesa (não pode diminuir o total de despesas nem o gráfico de categorias)
 const ehAbatimentoFatura = (t) => t.metodo === 'CREDITO' && Number(t.valor) < 0;
 
+// ===== Dados da empresa, suporte e páginas legais (os dados vêm de /public/empresa.js) =====
+const dadosEmpresa = () => window.FINZAP_EMPRESA || {};
+
+// Abre o WhatsApp de suporte com uma mensagem pronta (ou o e-mail, se não houver WhatsApp configurado)
+const abrirSuporteFinZap = (emailUsuario) => {
+  const { whatsappSuporte, emailContato } = dadosEmpresa();
+  const numero = String(whatsappSuporte || '').replace(/\D/g, '');
+  const texto = `Olá! Preciso de ajuda com o FinZap.${emailUsuario ? `\nMeu e-mail de cadastro: ${emailUsuario}` : ''}`;
+  if (numero) {
+    window.open(`https://wa.me/${numero}?text=${encodeURIComponent(texto)}`, '_blank', 'noopener');
+  } else if (emailContato) {
+    window.location.href = `mailto:${emailContato}?subject=${encodeURIComponent('Suporte FinZap')}&body=${encodeURIComponent(texto)}`;
+  } else {
+    alert('O contato de suporte ainda não foi configurado (arquivo public/empresa.js).');
+  }
+};
+
+// Rodapé com Termos de Uso, Política de Privacidade e Suporte
+const LinksLegais = ({ comSuporte = false, emailUsuario = '' }) => (
+  <p className="text-[11px] text-slate-500 text-center space-x-2">
+    <a href="/termos.html" target="_blank" rel="noreferrer" className="hover:text-emerald-400 hover:underline">Termos de Uso</a>
+    <span>·</span>
+    <a href="/privacidade.html" target="_blank" rel="noreferrer" className="hover:text-emerald-400 hover:underline">Privacidade</a>
+    {comSuporte && (
+      <>
+        <span>·</span>
+        <button type="button" onClick={() => abrirSuporteFinZap(emailUsuario)} className="hover:text-emerald-400 hover:underline">Suporte</button>
+      </>
+    )}
+  </p>
+);
+
 // O servidor grava status_assinatura e acesso_ate; o site só interpreta
 const calcularStatusAssinatura = (data) => {
   const ate = data?.acesso_ate?.toDate ? data.acesso_ate.toDate() : null;
@@ -348,6 +380,7 @@ export default function App() {
   ]);
 
   const isMaster = user?.email?.toLowerCase() === MASTER_EMAIL.toLowerCase();
+  const abrirSuporte = () => abrirSuporteFinZap(user?.email);
 
   // Primeiro acesso: o servidor cria o teste grátis. Se falhar (servidor fora do ar, limite de
   // tentativas...), mostra o motivo e um botão para tentar de novo, em vez de travar em "Verificando licença..."
@@ -1871,9 +1904,18 @@ export default function App() {
             </button>
           </form>
 
+          {!isLoginMode && (
+            <p className="mt-3 text-[11px] text-slate-500 text-center leading-relaxed">
+              Ao criar a conta, você concorda com os{' '}
+              <a href="/termos.html" target="_blank" rel="noreferrer" className="text-emerald-400 hover:underline">Termos de Uso</a> e a{' '}
+              <a href="/privacidade.html" target="_blank" rel="noreferrer" className="text-emerald-400 hover:underline">Política de Privacidade</a>.
+            </p>
+          )}
+
           <button onClick={() => { setIsLoginMode(!isLoginMode); setErroAuth(''); setAvisoAuth(''); }} className="mt-6 text-xs text-emerald-400 hover:text-emerald-300 w-full text-center block transition font-medium">
             {isLoginMode ? 'Não tem uma conta? Cadastre-se' : 'Já tem uma conta? Faça login'}
           </button>
+          <div className="mt-5 pt-4 border-t border-slate-800/80"><LinksLegais comSuporte emailUsuario={emailInput.trim()} /></div>
         </div>
       </div>
     );
@@ -1923,6 +1965,7 @@ export default function App() {
               </div>
             ) : <button onClick={assinarPlanoPro} disabled={gerandoPix} className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3.5 rounded-xl flex items-center justify-center gap-2 transition">{gerandoPix ? <RefreshCw className="w-5 h-5 animate-spin" /> : 'Assinar com PIX'}</button>}
             <button onClick={handleLogout} className="mt-6 text-xs text-rose-400 hover:underline">Sair da conta</button>
+            <div className="mt-4"><LinksLegais comSuporte emailUsuario={user?.email} /></div>
           </div>
         </div>
       );
@@ -2560,9 +2603,13 @@ export default function App() {
             <span className="block text-[10px] text-slate-500 uppercase font-semibold mb-0.5">Conta Logada</span>
             {user.email}
           </div>
+          <button onClick={abrirSuporte} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 text-slate-300 hover:bg-slate-700 transition">
+            <MessageSquare className="w-3.5 h-3.5" /> Falar com o Suporte
+          </button>
           <button onClick={handleLogout} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 transition border border-rose-500/20">
             <LogOut className="w-3.5 h-3.5" /> Sair do Sistema
           </button>
+          <LinksLegais />
         </div>
       </aside>
 

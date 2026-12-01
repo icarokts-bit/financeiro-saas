@@ -1,0 +1,51 @@
+/* Estilo das páginas de Termos de Uso e Política de Privacidade (mesmo tema claro do site) */
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f6f8fb;
+  color: #1e293b;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+.topo {
+  background: #ffffff;
+  border-bottom: 1px solid #e6eaf0;
+  padding: 14px 20px;
+}
+.topo a { color: #059669; text-decoration: none; font-weight: 600; font-size: 14px; }
+.topo a:hover { text-decoration: underline; }
+main {
+  max-width: 760px;
+  margin: 28px auto 60px;
+  background: #ffffff;
+  border: 1px solid #e6eaf0;
+  border-radius: 18px;
+  padding: 32px 36px;
+}
+h1 { font-size: 26px; margin: 0 0 4px; color: #0f172a; }
+.data { color: #6f7d92; font-size: 13px; margin: 0 0 24px; }
+h2 { font-size: 17px; margin: 28px 0 8px; color: #0f172a; }
+p, li { font-size: 15px; }
+ul { padding-left: 22px; }
+li { margin: 4px 0; }
+a { color: #059669; }
+.aviso {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  border-radius: 12px;
+  padding: 12px 16px;
+  font-size: 14px;
+}
+.pendente {
+  background: #fef3c7;
+  color: #92400e;
+  border-radius: 4px;
+  padding: 0 4px;
+  font-weight: 600;
+}
+.rodape { margin-top: 36px; font-size: 13px; color: #6f7d92; border-top: 1px solid #e6eaf0; padding-top: 16px; }
+@media (max-width: 600px) {
+  main { margin: 0; border-radius: 0; border: 0; padding: 22px 18px; }
+  h1 { font-size: 22px; }
+}
