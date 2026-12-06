@@ -333,6 +333,9 @@ export default function App() {
   const [whatsappQrEm, setWhatsappQrEm] = useState(null);
   const [agoraMs, setAgoraMs] = useState(Date.now());
   const [carregandoQr, setCarregandoQr] = useState(false);
+  // Verificação AO VIVO com o servidor (a cada minuto, com o site aberto): o banco pode dizer "Conectado"
+  // mesmo com o servidor fora do ar ou a conexão caída. null = tudo certo; senão { motivo, texto }.
+  const [whatsappAoVivo, setWhatsappAoVivo] = useState(null);
 
   // Formulários e Modais
   const [cartaoForm, setCartaoForm] = useState({ id: null, nome: '', limite: '', diaFechamento: '5', diaVencimento: '12', banco: '' });
@@ -541,6 +544,12 @@ export default function App() {
 
   const qrExpirado = !!whatsappQrCode && !!whatsappQrEm && (agoraMs - whatsappQrEm) > 60000;
 
+  // O que a tela mostra sobre o robô: o estado do banco, corrigido pela verificação ao vivo
+  const whatsappReconectando = whatsappStatus === 'RECONNECTING' || (whatsappStatus === 'CONNECTED' && !!whatsappAoVivo);
+  const whatsappFuncionando = whatsappStatus === 'CONNECTED' && !whatsappAoVivo && !whatsappAlerta;
+  const textoProblemaWhatsapp = whatsappAoVivo?.texto || whatsappAlerta
+    || (whatsappReconectando ? 'A conexão com o WhatsApp caiu e o FinZap está reconectando sozinho. Enquanto isso, o robô não responde.' : '');
+
   // Cadastro guiado: decide uma única vez, quando tudo já carregou. Aparece só para conta nova
   // (sem banco, sem cartão e sem ter concluído antes). Quem já tem dados nunca vê.
   useEffect(() => {
@@ -557,6 +566,55 @@ export default function App() {
   useEffect(() => {
     if (whatsappQrCode || whatsappStatus === 'CONNECTED' || whatsappErro) setCarregandoQr(false);
   }, [whatsappQrCode, whatsappStatus, whatsappErro]);
+
+  // Enquanto o banco diz "Conectado", pergunta ao servidor a cada minuto se a conexão está mesmo aberta.
+  // Só mostra problema depois de 2 respostas seguidas (uma reconexão de poucos segundos não pisca na tela).
+  useEffect(() => {
+    if (!user || whatsappStatus !== 'CONNECTED') return;
+    let cancelado = false;
+    let quedasSeguidas = 0;
+    let falhasServidor = 0;
+    const verificar = async () => {
+      if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+      try {
+        const res = await chamarApi('/whatsapp/status');
+        if (res.status >= 500) throw new Error(`servidor respondeu ${res.status}`);
+        if (!res.ok) return; // login expirado, limite de requisições ou servidor antigo sem esta rota: não é queda
+        const dados = await res.json();
+        falhasServidor = 0;
+        quedasSeguidas = dados.conectado ? 0 : quedasSeguidas + 1;
+        if (cancelado) return;
+        if (quedasSeguidas === 0) {
+          setWhatsappAoVivo(null);
+        } else if (quedasSeguidas >= 2) {
+          setWhatsappAoVivo({
+            motivo: 'CAIU',
+            texto: dados.estado === 'SEM_CONEXAO'
+              ? 'A conexão com o WhatsApp caiu. Clique em "Reconectar com novo QR Code" para voltar a usar o robô.'
+              : 'A conexão com o WhatsApp caiu e o FinZap está reconectando sozinho. Enquanto isso, o robô não responde.'
+          });
+        }
+      } catch {
+        falhasServidor += 1;
+        if (!cancelado && falhasServidor >= 2) {
+          setWhatsappAoVivo({
+            motivo: 'SERVIDOR_FORA',
+            texto: 'Não estamos conseguindo falar com o servidor do robô agora (ele pode estar reiniciando). Enquanto isso, o robô não responde no WhatsApp.'
+          });
+        }
+      }
+    };
+    verificar();
+    const intervalo = setInterval(verificar, 60000);
+    const aoVoltarParaAba = () => { if (document.visibilityState === 'visible') verificar(); };
+    document.addEventListener('visibilitychange', aoVoltarParaAba);
+    return () => {
+      cancelado = true;
+      clearInterval(intervalo);
+      document.removeEventListener('visibilitychange', aoVoltarParaAba);
+      setWhatsappAoVivo(null); // saiu do "Conectado" (ou trocou de conta): esquece o resultado anterior
+    };
+  }, [user, whatsappStatus]);
 
   useEffect(() => {
     if (cartoes.length > 0) {
@@ -2600,7 +2658,7 @@ export default function App() {
               <span className="flex items-center gap-3">
                 <QrCode className="w-4 h-4" /> Conexão WhatsApp
               </span>
-              <span className={`w-2.5 h-2.5 rounded-full ${whatsappStatus === 'CONNECTED' && !whatsappAlerta ? 'bg-emerald-400 shadow-sm shadow-emerald-400' : whatsappErro ? 'bg-rose-400 animate-pulse' : 'bg-amber-400 animate-pulse'}`}></span>
+              <span className={`w-2.5 h-2.5 rounded-full ${whatsappFuncionando ? 'bg-emerald-400 shadow-sm shadow-emerald-400' : whatsappErro && !whatsappReconectando ? 'bg-rose-400 animate-pulse' : 'bg-amber-400 animate-pulse'}`}></span>
             </button>
 
             {isMaster && (
@@ -2632,14 +2690,20 @@ export default function App() {
         
         <div className="lg:col-span-2 space-y-6">
 
-          {/* AVISO: WhatsApp com problema (conectado sem receber, ou desconectado pelo WhatsApp) */}
-          {abaAtiva !== 'whatsapp' && (whatsappAlerta || (whatsappErro && whatsappStatus !== 'CONNECTED')) && (
-            <div className={`text-xs rounded-2xl px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-2 border ${whatsappAlerta ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+          {/* AVISO: WhatsApp com problema (caiu/reconectando, conectado sem receber, ou desconectado pelo WhatsApp) */}
+          {abaAtiva !== 'whatsapp' && (whatsappReconectando || whatsappAlerta || (whatsappErro && whatsappStatus !== 'CONNECTED')) && (
+            <div className={`text-xs rounded-2xl px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-2 border ${whatsappReconectando || whatsappAlerta ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
               <span className="flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
-                {whatsappAlerta ? 'Seu WhatsApp parece não estar recebendo mensagens. O robô pode não responder.' : `WhatsApp desconectado: ${whatsappErro}`}
+                {whatsappAoVivo?.motivo === 'SERVIDOR_FORA'
+                  ? 'O servidor do robô não está respondendo agora. Enquanto isso, o robô não responde no WhatsApp.'
+                  : whatsappReconectando
+                    ? 'A conexão com o WhatsApp caiu. O robô não responde até reconectar.'
+                    : whatsappAlerta
+                      ? 'Seu WhatsApp parece não estar recebendo mensagens. O robô pode não responder.'
+                      : `WhatsApp desconectado: ${whatsappErro}`}
               </span>
-              <button onClick={() => setAbaAtiva('whatsapp')} className={`font-bold px-3 py-1.5 rounded-lg shrink-0 ${whatsappAlerta ? 'bg-amber-500 hover:bg-amber-400 text-slate-950' : 'bg-rose-500 hover:bg-rose-400 text-white'}`}>
+              <button onClick={() => setAbaAtiva('whatsapp')} className={`font-bold px-3 py-1.5 rounded-lg shrink-0 ${whatsappReconectando || whatsappAlerta ? 'bg-amber-500 hover:bg-amber-400 text-slate-950' : 'bg-rose-500 hover:bg-rose-400 text-white'}`}>
                 Resolver
               </button>
             </div>
@@ -2689,7 +2753,7 @@ export default function App() {
                               const cor = expirado ? 'bg-rose-500/20 text-rose-400' : rotulo === 'ATIVO' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400';
                               return <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${cor}`}>Plano: {rotulo}</span>;
                             })()}
-                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${cliente.whatsapp_status === 'CONNECTED' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-400'}`}>
+                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${cliente.whatsapp_status === 'CONNECTED' ? 'bg-emerald-500/20 text-emerald-400' : cliente.whatsapp_status === 'RECONNECTING' ? 'bg-amber-500/20 text-amber-400' : 'bg-slate-800 text-slate-400'}`}>
                               WPP: {cliente.whatsapp_status || 'DESCONECTADO'}
                             </span>
                           </div>
@@ -2747,7 +2811,7 @@ export default function App() {
           )}
 
           {/* BANNER DE ALERTA: WHATSAPP DESCONECTADO */}
-          {abaAtiva !== 'admin' && whatsappStatus !== 'CONNECTED' && (
+          {abaAtiva !== 'admin' && whatsappStatus !== 'CONNECTED' && whatsappStatus !== 'RECONNECTING' && (
             <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
               <div className="flex items-center gap-3.5">
                 <div className="w-10 h-10 bg-amber-500/20 text-amber-400 rounded-xl flex items-center justify-center shrink-0 border border-amber-500/30">
@@ -4053,20 +4117,25 @@ export default function App() {
               </div>
 
               <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl flex flex-col items-center justify-center min-h-[260px]">
-                {whatsappStatus === 'CONNECTED' && whatsappAlerta ? (
-                  // Conectado, mas o servidor detectou que não está recebendo mensagens
+                {whatsappReconectando || (whatsappStatus === 'CONNECTED' && whatsappAlerta) ? (
+                  // A conexão caiu (o servidor está reconectando), o servidor está fora,
+                  // ou está "conectado" mas o servidor detectou que não chegam mensagens
                   <div className="space-y-3 py-6 px-2 max-w-sm">
                     <div className="w-12 h-12 bg-amber-500/20 text-amber-400 rounded-full flex items-center justify-center mx-auto">
-                      <AlertTriangle className="w-6 h-6" />
+                      {whatsappReconectando ? <RefreshCw className="w-6 h-6 animate-spin" /> : <AlertTriangle className="w-6 h-6" />}
                     </div>
-                    <p className="text-sm font-bold text-amber-400">Conexão com problema</p>
-                    <p className="text-xs text-slate-400">{whatsappAlerta}</p>
-                    <button
-                      onClick={async () => { await desconectarWhatsApp(); setTimeout(() => solicitarConexaoWhatsApp(), 1500); }}
-                      className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-4 py-2 rounded-xl transition"
-                    >
-                      Reconectar com novo QR Code
-                    </button>
+                    <p className="text-sm font-bold text-amber-400">
+                      {whatsappAoVivo?.motivo === 'SERVIDOR_FORA' ? 'Servidor do robô fora do ar' : whatsappReconectando ? 'Conexão caiu — reconectando' : 'Conexão com problema'}
+                    </p>
+                    <p className="text-xs text-slate-400">{textoProblemaWhatsapp}</p>
+                    {whatsappAoVivo?.motivo !== 'SERVIDOR_FORA' && (
+                      <button
+                        onClick={async () => { await desconectarWhatsApp(); setTimeout(() => solicitarConexaoWhatsApp(), 1500); }}
+                        className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-4 py-2 rounded-xl transition"
+                      >
+                        Reconectar com novo QR Code
+                      </button>
+                    )}
                   </div>
                 ) : whatsappStatus === 'CONNECTED' ? (
                   <div className="space-y-3 py-8">

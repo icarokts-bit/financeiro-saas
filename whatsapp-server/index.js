@@ -48,7 +48,7 @@ const ORIGENS_PERMITIDAS = (process.env.ALLOWED_ORIGINS || 'https://financeiro-s
   .filter(Boolean);
 
 // Identifica qual versão do servidor está no ar (aparece no log de inicialização e em GET /)
-const BUILD_ID = '2026-11-25-banco-v7';
+const BUILD_ID = '2026-12-06-conexao-v8';
 
 // Registro de cada chamada (método, rota, status e origem): sem isso, uma chamada recusada
 // por CORS, login ou assinatura não deixava nenhum rastro nos logs do Railway
@@ -243,23 +243,47 @@ async function garantirModoAtivo(sock, userId) {
 }
 
 // ============================================================================
+// ESTADO DA CONEXÃO NO BANCO: o site mostra exatamente o que está gravado aqui.
+// As gravações de cada usuário entram numa fila (uma por vez, na ordem em que foram decididas):
+// assim um "reconectando" antigo nunca chega depois de um "conectado" mais novo.
+// ============================================================================
+const filaEstadoPorUsuario = new Map(); // userId -> última gravação da fila
+function gravarEstadoWhatsApp(userId, campos) {
+  const anterior = filaEstadoPorUsuario.get(userId) || Promise.resolve();
+  const atual = anterior
+    .then(() => {
+      if (contasSendoExcluidas.has(userId)) return null; // conta apagada: não recria o documento
+      return db.collection('users').doc(userId).set(campos, { merge: true });
+    })
+    .catch((e) => console.warn(`⚠️ ${userId}: não foi possível gravar o estado do WhatsApp (${e?.message || e})`));
+  filaEstadoPorUsuario.set(userId, atual);
+  atual.then(() => {
+    if (filaEstadoPorUsuario.get(userId) === atual) filaEstadoPorUsuario.delete(userId);
+  });
+  return atual;
+}
+
+// ============================================================================
 // SAÚDE DA CONEXÃO: detecta quando o WhatsApp para de entregar mensagens a uma conexão "aberta"
 // (o site mostrava "Conectado" e o robô não respondia) e avisa o cliente de verdade.
 // ============================================================================
-const ultimoPacotePorUsuario = new Map();   // userId -> quando chegou a última mensagem (de qualquer conversa)
-const conectadoDesdePorUsuario = new Map(); // userId -> quando a conexão atual abriu
+const ultimoPacotePorUsuario = new Map();   // userId -> quando chegou o último sinal do WhatsApp (mensagem, recibo, notificação ou status)
+const conectadoDesdePorUsuario = new Map(); // userId -> quando a conexão atual abriu (só existe enquanto ela está aberta)
+const monitoradoDesde = new Map();          // userId -> quando a conexão abriu pela 1ª vez neste servidor (reconexões automáticas NÃO zeram)
 const forasDaListaSeguidas = new Map();     // userId -> verificações seguidas sem o FinZap na lista de aparelhos
-const reconexaoPorSilencio = new Map();     // userId -> quando já tentamos reconectar por silêncio
+const reconexaoPorSilencio = new Map();     // userId -> quando reconectamos por silêncio (só some quando volta a chegar sinal)
 const alertaAtual = new Map();              // userId -> texto do alerta gravado no banco (evita gravar repetido)
 
-const SILENCIO_SUSPEITO_MS = 2 * 60 * 60 * 1000; // 2h sem nenhuma mensagem de nenhuma conversa
+const SILENCIO_SUSPEITO_MS = 2 * 60 * 60 * 1000;             // 2h sem nenhum sinal do WhatsApp
+const ESPERA_APOS_RECONEXAO_POR_SILENCIO_MS = 15 * 60 * 1000; // reconectou e continuou mudo: avisa o cliente
 
 // Grava (ou limpa) o aviso que o site mostra. Só grava quando muda.
 async function definirAlertaWhatsApp(userId, texto) {
   const valor = texto || null;
   if ((alertaAtual.get(userId) || null) === valor) return;
-  alertaAtual.set(userId, valor);
-  await db.collection('users').doc(userId).set({ whatsapp_alerta: valor }, { merge: true }).catch(() => {});
+  if (valor) alertaAtual.set(userId, valor);
+  else alertaAtual.delete(userId);
+  await gravarEstadoWhatsApp(userId, { whatsapp_alerta: valor });
 }
 
 // Pergunta ao WhatsApp a lista de aparelhos da conta (igual a "Aparelhos conectados" no celular)
@@ -281,7 +305,8 @@ async function verificarSaudeDasConexoes() {
   const horaBR = new Date(agora - 3 * 60 * 60 * 1000).getUTCHours();
   for (const [userId, sock] of sessions) {
     try {
-      if (!sock?.user?.id || !conectadoDesdePorUsuario.has(userId)) continue; // ainda conectando
+      // Conexão que não está aberta é assunto do vigia das conexões (mais abaixo)
+      if (!sock?.user?.id || !conectadoDesdePorUsuario.has(userId)) continue;
 
       // 1) O FinZap ainda está na lista de aparelhos da conta?
       let vinculado = null;
@@ -303,7 +328,7 @@ async function verificarSaudeDasConexoes() {
           geracaoSessao.set(userId, (geracaoSessao.get(userId) || 0) + 1);
           encerrarSocket(sock);
           forasDaListaSeguidas.delete(userId);
-          await definirAlertaWhatsApp(userId, null);
+          esquecerEstadoDaConexao(userId);
           await registrarErroWhatsApp(userId, 'O WhatsApp desvinculou o FinZap da sua conta (ele não aparece mais em "Aparelhos conectados"). Gere um novo QR Code para reconectar.');
           continue;
         }
@@ -311,22 +336,23 @@ async function verificarSaudeDasConexoes() {
         forasDaListaSeguidas.delete(userId);
       }
 
-      // 2) Silêncio longo: nenhuma mensagem de nenhuma conversa há 2h (só entre 7h e 23h)
-      const referencia = Math.max(ultimoPacotePorUsuario.get(userId) || 0, conectadoDesdePorUsuario.get(userId) || 0);
-      const emSilencio = agora - referencia > SILENCIO_SUSPEITO_MS;
-      if (!emSilencio) {
-        reconexaoPorSilencio.delete(userId);
-        await definirAlertaWhatsApp(userId, null);
-      } else if (horaBR >= 7 && horaBR < 23) {
-        if (!reconexaoPorSilencio.has(userId)) {
-          // Primeira vez: tenta reconectar (o WhatsApp entrega o que estiver acumulado)
-          console.warn(`🩺 ${userId}: 2h sem receber mensagens. Reconectando para tentar recuperar.`);
-          reconexaoPorSilencio.set(userId, agora);
-          encerrarSocket(sock); // o evento de "fechou" agenda a reconexão normal
-        } else {
-          await definirAlertaWhatsApp(userId,
-            'Não recebemos nenhuma mensagem do seu WhatsApp nas últimas 2 horas. Se o robô não estiver respondendo, clique em "Desconectar Aparelho" e gere um novo QR Code.');
-        }
+      // 2) Silêncio longo: nenhum sinal do WhatsApp há 2h (só entre 7h e 23h).
+      // A referência NÃO é zerada pelas reconexões automáticas: antes, a reconexão por silêncio
+      // reiniciava o relógio e apagava a marca, então o aviso nunca chegava a aparecer no site.
+      const referencia = Math.max(ultimoPacotePorUsuario.get(userId) || 0, monitoradoDesde.get(userId) || 0);
+      if (agora - referencia <= SILENCIO_SUSPEITO_MS) continue; // recebendo normalmente
+      if (horaBR < 7 || horaBR >= 23) continue;                 // de madrugada, silêncio é normal
+
+      const reconectouEm = reconexaoPorSilencio.get(userId);
+      if (!reconectouEm) {
+        // Primeira vez: tenta reconectar (o WhatsApp entrega o que estiver acumulado)
+        console.warn(`🩺 ${userId}: 2h sem nenhum sinal do WhatsApp. Reconectando para tentar recuperar.`);
+        reconexaoPorSilencio.set(userId, agora);
+        encerrarSocket(sock); // o evento de "fechou" agenda a reconexão normal
+      } else if (agora - reconectouEm >= ESPERA_APOS_RECONEXAO_POR_SILENCIO_MS) {
+        // Reconectou e continua mudo: avisa no site (o aviso some sozinho quando chegar qualquer sinal)
+        await definirAlertaWhatsApp(userId,
+          'Não recebemos nenhuma mensagem do seu WhatsApp nas últimas 2 horas, nem depois de reconectar. Se o robô não estiver respondendo, clique em "Reconectar com novo QR Code".');
       }
     } catch (e) {
       console.error(`Erro ao verificar a saúde da conexão de ${userId}:`, e);
@@ -356,9 +382,14 @@ const contarPacoteBruto = (userId, node) => {
   const c = contadorDe(userId);
   c.brutos += 1;
   if (node?.attrs?.offline) c.brutosAtrasados += 1;
-  // Chegou mensagem: a conexão está saudável (limpa o aviso de silêncio, se houver)
+  registrarSinal(userId);
+};
+// Chegou algo do WhatsApp para esta conexão (mensagem, recibo, notificação ou status): ela está
+// viva e recebendo. Limpa o aviso de silêncio, se houver.
+const registrarSinal = (userId) => {
   ultimoPacotePorUsuario.set(userId, Date.now());
-  if (alertaAtual.get(userId)) definirAlertaWhatsApp(userId, null);
+  reconexaoPorSilencio.delete(userId);
+  if (alertaAtual.get(userId) && conectadoDesdePorUsuario.has(userId)) definirAlertaWhatsApp(userId, null);
 };
 setInterval(() => {
   for (const [userId, c] of eventosPorUsuario) {
@@ -366,6 +397,107 @@ setInterval(() => {
   }
   eventosPorUsuario.clear();
 }, 60 * 1000).unref();
+
+// ============================================================================
+// VIGIA DAS CONEXÕES: conexão já pareada que caiu e não voltou é reconectada, e o site passa a
+// mostrar "reconectando" (antes ficava "Conectado" com o robô parado: quedas que caíam em casos
+// sem reconexão, como o erro 440 ou uma falha ao iniciar, nunca eram retomadas nem avisadas).
+// Quedas rápidas (a reconexão normal resolve em segundos) não aparecem no site.
+// ============================================================================
+const quedaDesde = new Map();        // userId -> quando a conexão caiu (e ainda não voltou)
+const nivelAvisoQueda = new Map();   // userId -> 1 = avisou "reconectando" | 2 = avisou "gere um novo QR"
+const reconexaoAgendada = new Map(); // userId -> marca da reconexão agendada (o vigia não cria outra por cima)
+const iniciandoConexao = new Set();  // userIds com a criação da conexão em andamento
+
+const AVISAR_QUEDA_APOS_MS = 2 * 60 * 1000;     // fora do ar há 2 min: o site mostra "reconectando"
+const SUGERIR_NOVO_QR_APOS_MS = 20 * 60 * 1000; // fora há 20 min: o site sugere um novo QR (e seguimos tentando)
+const CONEXAO_TRAVADA_MS = 3 * 60 * 1000;       // conexão que não abre nem fecha nesse tempo é recriada
+
+const marcarQueda = (userId) => {
+  if (!quedaDesde.has(userId)) quedaDesde.set(userId, Date.now());
+};
+const limparQueda = (userId) => {
+  quedaDesde.delete(userId);
+  nivelAvisoQueda.delete(userId);
+};
+// Esquece o que o vigia e a verificação de saúde sabem da conexão (novo QR, desconexão, desvínculo)
+const esquecerEstadoDaConexao = (userId) => {
+  limparQueda(userId);
+  reconexaoAgendada.delete(userId);
+  monitoradoDesde.delete(userId);
+  reconexaoPorSilencio.delete(userId);
+  substituicoesRecentes.delete(userId);
+  alertaAtual.delete(userId);
+};
+
+// Há no volume uma sessão já pareada (QR lido) para o usuário?
+const sessaoPareadaNoVolume = (userId) => {
+  try {
+    const creds = JSON.parse(fs.readFileSync(path.join(AUTH_BASE_DIR, `session_${userId}`, 'creds.json'), 'utf8'));
+    return !!creds?.me?.id;
+  } catch (e) {
+    return false;
+  }
+};
+
+const marcarReconectando = (userId, texto) => {
+  alertaAtual.set(userId, texto);
+  return gravarEstadoWhatsApp(userId, {
+    whatsapp_status: 'RECONNECTING',
+    whatsapp_alerta: texto,
+    whatsapp_qrcode: null,
+    whatsapp_qr_em: null
+  });
+};
+
+async function vigiarConexoes() {
+  if (servidorEncerrando) return;
+  const agora = Date.now();
+
+  // Conexão pareada criada há minutos que nunca abriu (nem fechou): travou no meio do caminho
+  for (const [userId, sock] of sessions) {
+    if (sock?._pareada && !conectadoDesdePorUsuario.has(userId) && agora - (sock._criadaEm || agora) > CONEXAO_TRAVADA_MS) {
+      marcarQueda(userId);
+    }
+  }
+
+  for (const [userId, desde] of quedaDesde) {
+    try {
+      if (contasSendoExcluidas.has(userId) || conectadoDesdePorUsuario.has(userId)) {
+        limparQueda(userId);
+        continue;
+      }
+      if (!sessaoPareadaNoVolume(userId)) {
+        // A sessão salva sumiu (ex.: desconectou pelo site): não há o que reconectar
+        limparQueda(userId);
+        continue;
+      }
+
+      // Nenhuma reconexão em andamento (nem agendada)? Reconecta agora.
+      const sock = sessions.get(userId);
+      const travada = !!sock && agora - (sock._criadaEm || 0) > CONEXAO_TRAVADA_MS;
+      if (!reconexaoAgendada.has(userId) && !iniciandoConexao.has(userId) && (!sock || travada)) {
+        console.warn(`🛟 ${userId}: conexão fora do ar há ${Math.round((agora - desde) / 60000)} min sem reconexão em andamento. Reconectando agora.`);
+        startWhatsAppForUser(userId);
+      }
+
+      // Aviso no site (cada nível é gravado uma única vez)
+      const fora = agora - desde;
+      if (fora >= SUGERIR_NOVO_QR_APOS_MS && nivelAvisoQueda.get(userId) !== 2) {
+        nivelAvisoQueda.set(userId, 2);
+        console.warn(`🚨 ${userId}: 20 min sem conseguir reconectar. Avisando no site.`);
+        await marcarReconectando(userId, 'Não conseguimos reconectar seu WhatsApp nos últimos 20 minutos, e o robô não está respondendo. Clique em "Reconectar com novo QR Code" para voltar a usar. Enquanto isso, continuamos tentando sozinhos.');
+      } else if (fora >= AVISAR_QUEDA_APOS_MS && !nivelAvisoQueda.has(userId)) {
+        nivelAvisoQueda.set(userId, 1);
+        console.warn(`⚠️ ${userId}: conexão fora do ar há mais de 2 min. Avisando no site.`);
+        await marcarReconectando(userId, 'A conexão com o WhatsApp caiu e o FinZap está reconectando sozinho. Enquanto isso, o robô não responde.');
+      }
+    } catch (e) {
+      console.error(`Erro ao vigiar a conexão de ${userId}:`, e);
+    }
+  }
+}
+setInterval(() => vigiarConexoes(), 60 * 1000).unref();
 
 // IDs das mensagens já processadas (evita processar a mesma duas vezes). Guarda as 2.000 mais recentes.
 const mensagensJaProcessadas = new Set();
@@ -379,6 +511,7 @@ const sentMessagesCache = new Map();
 
 const tentativasReconexao = new Map(); // userId -> tentativas seguidas sem conseguir abrir a conexão
 const tentativas405 = new Map();       // userId -> vezes que o WhatsApp recusou a versão (erro 405)
+const substituicoesRecentes = new Map(); // userId -> horários dos últimos erros 440 (sessão assumida por outra conexão)
 const contasSendoExcluidas = new Set(); // userIds em exclusão/excluídos: o robô ignora e não grava nada
 const geracaoSessao = new Map();       // userId -> número que muda quando o usuário pede nova conexão/desconexão
 
@@ -417,12 +550,15 @@ async function obterVersaoWhatsApp(forcarAtualizar = false) {
 }
 
 // Mostra o motivo no site (campo só escrito pelo servidor) e deixa o usuário tentar de novo
-const registrarErroWhatsApp = (userId, texto) =>
-  db.collection('users').doc(userId).set({
+const registrarErroWhatsApp = (userId, texto) => {
+  alertaAtual.delete(userId);
+  return gravarEstadoWhatsApp(userId, {
     whatsapp_status: 'DISCONNECTED',
     whatsapp_qrcode: null,
-    whatsapp_erro: texto
-  }, { merge: true }).catch(() => {});
+    whatsapp_erro: texto,
+    whatsapp_alerta: null
+  });
+};
 
 // Reconexão agendada que é cancelada se o usuário pedir nova conexão/desconexão enquanto espera
 // Fica true quando o Railway manda o servidor parar (deploy/reinício): a partir daí nada reconecta
@@ -431,7 +567,11 @@ let servidorEncerrando = false;
 
 const agendarReconexao = (userId, esperaMs, forcarVersaoNova = false) => {
   const geracao = geracaoSessao.get(userId) || 0;
+  const marca = Symbol('reconexao');
+  reconexaoAgendada.set(userId, marca);
   setTimeout(() => {
+    if (reconexaoAgendada.get(userId) !== marca) return; // cancelada, ou há outra agendada depois desta (ela é que vale)
+    reconexaoAgendada.delete(userId);
     if (servidorEncerrando) return;
     if ((geracaoSessao.get(userId) || 0) !== geracao) return;
     startWhatsAppForUser(userId, forcarVersaoNova);
@@ -846,13 +986,19 @@ app.post(['/conectar', '/whatsapp/iniciar'], autenticarUsuario, limiteConexaoWpp
     geracaoSessao.set(userId, (geracaoSessao.get(userId) || 0) + 1);
     tentativasReconexao.delete(userId);
     tentativas405.delete(userId);
+    esquecerEstadoDaConexao(userId); // antes de qualquer espera: o vigia não pode reconectar a sessão antiga
     if (sockAntigo) {
       encerrarSocket(sockAntigo);
     }
 
     limparPastaSessaoLocal(userId);
-    alertaAtual.delete(userId);
-    await db.collection('users').doc(userId).set({ whatsapp_erro: null, whatsapp_qrcode: null, whatsapp_qr_em: null, whatsapp_alerta: null }, { merge: true }).catch(() => {});
+    await gravarEstadoWhatsApp(userId, {
+      whatsapp_status: 'DISCONNECTED',
+      whatsapp_erro: null,
+      whatsapp_qrcode: null,
+      whatsapp_qr_em: null,
+      whatsapp_alerta: null
+    });
     startWhatsAppForUser(userId, true);
     res.json({ ok: true, message: 'Gerando novo QR Code...' });
   } catch (err) {
@@ -868,26 +1014,38 @@ async function desligarWhatsAppDoUsuario(userId) {
   geracaoSessao.set(userId, (geracaoSessao.get(userId) || 0) + 1);
   tentativasReconexao.delete(userId);
   tentativas405.delete(userId);
+  esquecerEstadoDaConexao(userId); // antes de qualquer espera: o vigia não pode reconectar a sessão que está saindo
   if (sock) {
     try { await sock.logout(); } catch (e) {}
   }
 
   limparPastaSessaoLocal(userId);
-  alertaAtual.delete(userId);
 }
 
 app.post(['/desconectar', '/whatsapp/desconectar'], autenticarUsuario, limiteConexaoWpp, async (req, res) => {
   const userId = req.uid;
   await desligarWhatsAppDoUsuario(userId);
 
-  await db.collection('users').doc(userId).set({
+  await gravarEstadoWhatsApp(userId, {
     whatsapp_status: 'DISCONNECTED',
     whatsapp_qrcode: null,
     whatsapp_erro: null,
     whatsapp_alerta: null
-  }, { merge: true }).catch(() => {});
+  });
 
   res.json({ ok: true });
+});
+
+// Estado AO VIVO da conexão, direto da memória do servidor. O site confere de tempos em tempos:
+// se o servidor caiu ou perdeu a conexão, o banco pode ainda dizer "Conectado"; esta resposta não.
+app.post('/whatsapp/status', autenticarUsuario, (req, res) => {
+  const userId = req.uid;
+  const conectado = conectadoDesdePorUsuario.has(userId);
+  const estado = conectado ? 'CONECTADO'
+    : quedaDesde.has(userId) || reconexaoAgendada.has(userId) || iniciandoConexao.has(userId) ? 'RECONECTANDO'
+    : sessions.has(userId) ? 'CONECTANDO'
+    : 'SEM_CONEXAO';
+  res.json({ conectado, estado, fora_desde: quedaDesde.get(userId) || null, build: BUILD_ID });
 });
 
 // Exclusão da conta (direito do titular — LGPD art. 18). Apaga o WhatsApp conectado, todos os dados
@@ -925,7 +1083,8 @@ app.post('/conta/excluir', autenticarUsuario, limiteExcluirConta, async (req, re
     });
 
     for (const mapa of [userJids, ultimoPacotePorUsuario, conectadoDesdePorUsuario, forasDaListaSeguidas,
-      reconexaoPorSilencio, eventosPorUsuario, cacheRegras]) {
+      reconexaoPorSilencio, eventosPorUsuario, cacheRegras, monitoradoDesde, quedaDesde, nivelAvisoQueda,
+      reconexaoAgendada, substituicoesRecentes]) {
       mapa.delete(userId);
     }
     console.log(`🗑️ Conta excluída a pedido do usuário: ${userId}`);
@@ -941,9 +1100,12 @@ app.post('/conta/excluir', autenticarUsuario, limiteExcluirConta, async (req, re
 // 2. INICIALIZAÇÃO DO SOCKET DO WHATSAPP (COM VOLUME LOCAL - ZERO FIRESTORE)
 // ============================================================================
 async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
+  // O usuário pode pedir novo QR/desconectar enquanto esta conexão está sendo preparada: aí ela é descartada
+  const geracao = geracaoSessao.get(userId) || 0;
+  iniciandoConexao.add(userId);
   try {
     console.log(`⚡ A iniciar instância WhatsApp (Volume Local) para userId: ${userId}`);
-    
+
     const userAuthDir = path.join(AUTH_BASE_DIR, `session_${userId}`);
     if (!fs.existsSync(userAuthDir)) {
       fs.mkdirSync(userAuthDir, { recursive: true });
@@ -951,6 +1113,10 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 
     const { state, saveCreds } = await useMultiFileAuthState(userAuthDir);
     const { version, origem: origemVersao } = await obterVersaoWhatsApp(forcarVersaoNova);
+    if ((geracaoSessao.get(userId) || 0) !== geracao || servidorEncerrando || contasSendoExcluidas.has(userId)) {
+      console.log(`↩️ ${userId}: pedido de conexão substituído enquanto era preparado; descartado.`);
+      return;
+    }
     console.log(`📦 Versão do WhatsApp para ${userId}: ${version ? version.join('.') : 'padrão'} (${origemVersao})`);
     // Pareada = já tem o número conectado (creds.me). O campo "registered" só vira true no pareamento
     // por CÓDIGO; pelo QR Code ele continua false, e o servidor achava que a sessão não estava pareada.
@@ -973,6 +1139,9 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
       }
     });
 
+    sock._pareada = sessaoPareada; // o vigia só cuida de conexões já pareadas (QR lido)
+    sock._criadaEm = Date.now();
+
     const anterior = sessions.get(userId);
     sessions.set(userId, sock);
     if (anterior && anterior !== sock) {
@@ -991,35 +1160,48 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
 
     const tratarMudancaConexao = async (update) => {
       const { connection, lastDisconnect, qr } = update;
-      const userRef = db.collection('users').doc(userId);
 
-      if (qr) {
+      if (qr && sessions.get(userId) === sock) {
         console.log(`📱 QR Code gerado para ${userId}`);
         const qrBase64 = await QRCode.toDataURL(qr);
-        await userRef.set({
-          whatsapp_status: 'WAITING_QR',
-          whatsapp_qrcode: qrBase64,
-          whatsapp_qr_em: Date.now(),
-          whatsapp_erro: null
-        }, { merge: true }).catch(() => {});
+        if (sessions.get(userId) === sock) {
+          await gravarEstadoWhatsApp(userId, {
+            whatsapp_status: 'WAITING_QR',
+            whatsapp_qrcode: qrBase64,
+            whatsapp_qr_em: Date.now(),
+            whatsapp_erro: null
+          });
+        }
       }
 
       if (connection === 'open') {
+        // Conexão antiga que abriu atrasada (já foi substituída por outra): descarta
+        if (sessions.get(userId) !== sock) {
+          encerrarSocket(sock);
+          return;
+        }
         const meJid = sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : null;
         if (meJid) userJids.set(userId, meJid);
 
-        await userRef.set({
+        // Estado em memória primeiro: o vigia e a verificação ao vivo do site enxergam na hora
+        const agora = Date.now();
+        const estavaForaDesde = quedaDesde.get(userId);
+        conectadoDesdePorUsuario.set(userId, agora);
+        if (!monitoradoDesde.has(userId)) monitoradoDesde.set(userId, agora);
+        limparQueda(userId);
+        alertaAtual.delete(userId);
+        tentativasReconexao.delete(userId);
+        tentativas405.delete(userId);
+
+        gravarEstadoWhatsApp(userId, {
           whatsapp_status: 'CONNECTED',
           whatsapp_qrcode: null,
           whatsapp_qr_em: null,
           whatsapp_jid: meJid,
-          whatsapp_erro: null
-        }, { merge: true }).catch(() => {});
-        tentativasReconexao.delete(userId);
-        tentativas405.delete(userId);
-        console.log(`✅ WhatsApp CONECTADO para: ${userId} (${meJid})`);
-
-        conectadoDesdePorUsuario.set(userId, Date.now());
+          whatsapp_erro: null,
+          whatsapp_alerta: null
+        });
+        console.log(`✅ WhatsApp CONECTADO para: ${userId} (${meJid})${estavaForaDesde ? ` — voltou depois de ${Math.round((agora - estavaForaDesde) / 1000)}s fora do ar` : ''}`);
 
         // Garante que o WhatsApp trate esta conexão como ATIVA (senão ele só entrega as mensagens na próxima reconexão)
         garantirModoAtivo(sock, userId);
@@ -1042,31 +1224,47 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
         const detalhe = lastDisconnect?.error?.message || '';
         console.log(`🔌 Conexão de ${userId} fechou (código ${statusCode ?? 'sem código'}${detalhe ? `: ${detalhe}` : ''})`);
         const foiDeslogado = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        // Sessão já pareada (QR lido): esta conexão TEM que voltar sozinha. Fica marcada como "caída"
+        // até abrir de novo; se demorar, o vigia avisa no site e garante que haja uma reconexão em andamento.
+        const pareadaAgora = !!state.creds?.me?.id;
+
+        // As decisões abaixo são tomadas sem esperar o banco (as gravações entram na fila do usuário).
+        // Assim, um pedido de novo QR que chegue no meio não é atropelado por esta reconexão.
 
         // A conexão que gerou o QR da tela morreu: tira o QR para ninguém escanear um QR "morto"
         // (o celular responde "Não foi possível conectar o dispositivo")
-        if (!foiDeslogado) {
-          await userRef.set({ whatsapp_qrcode: null, whatsapp_qr_em: null }, { merge: true }).catch(() => {});
+        if (!foiDeslogado && !pareadaAgora) {
+          gravarEstadoWhatsApp(userId, { whatsapp_qrcode: null, whatsapp_qr_em: null });
         }
 
         if (foiDeslogado) {
-          console.log(`🛑 Sessão encerrada/deslogada para ${userId}. Limpando arquivos.`);
+          // Foi o WhatsApp que encerrou (a desconexão pelo site tira a conexão do mapa antes e não chega aqui)
+          console.log(`🛑 Sessão encerrada/deslogada pelo WhatsApp para ${userId}. Limpando arquivos.`);
           limparPastaSessaoLocal(userId);
           sessions.delete(userId);
           tentativasReconexao.delete(userId);
-          await userRef.set({
-            whatsapp_status: 'DISCONNECTED',
-            whatsapp_qrcode: null,
-            whatsapp_erro: null
-          }, { merge: true }).catch(() => {});
+          esquecerEstadoDaConexao(userId);
+          registrarErroWhatsApp(userId, 'O WhatsApp desconectou o FinZap: o aparelho foi removido em "Aparelhos conectados" no celular, ou a sessão expirou. Gere um novo QR Code para voltar a usar o robô.');
 
         } else if (statusCode === DisconnectReason.connectionReplaced) {
-          // Outra instância do servidor abriu a MESMA sessão (acontece em todo deploy/reinício do Railway, quando a
-          // instância nova sobe antes da antiga sair). Quem foi substituída só sai de cena: NÃO grava
-          // "desconectado" no banco, senão a instância nova (que está conectada) fica marcada como desconectada
-          // e a sessão não é restaurada no próximo reinício.
-          console.warn(`⚠️ Sessão de ${userId} assumida por outra instância (440). Esta instância deixa de usá-la.`);
-          sessions.delete(userId);
+          // Outra conexão abriu esta MESMA sessão. Antes esta instância só saía de cena e o site seguia
+          // "Conectado" com o robô parado. Agora retoma a sessão; se a disputa se repetir, para e avisa
+          // no site (para não ficar derrubando a outra conexão em ciclo).
+          // Em deploy/reinício o servidor antigo recebe SIGTERM e não retoma (servidorEncerrando).
+          const agora = Date.now();
+          const recentes = (substituicoesRecentes.get(userId) || []).filter(t => agora - t < 30 * 60 * 1000);
+          recentes.push(agora);
+          substituicoesRecentes.set(userId, recentes);
+          if (recentes.length >= 3) {
+            console.error(`❌ Sessão de ${userId} assumida por outra conexão ${recentes.length}x em 30 min (440). Parando de disputar e avisando no site.`);
+            sessions.delete(userId);
+            esquecerEstadoDaConexao(userId);
+            registrarErroWhatsApp(userId, 'A conexão do seu WhatsApp com o FinZap foi aberta em outro lugar várias vezes seguidas e foi encerrada. Gere um novo QR Code para reconectar.');
+          } else {
+            console.warn(`⚠️ Sessão de ${userId} assumida por outra conexão (440, ${recentes.length}ª vez em 30 min). Retomando em 60s.`);
+            marcarQueda(userId);
+            agendarReconexao(userId, 60 * 1000);
+          }
 
         } else if (statusCode === 405) {
           // WhatsApp recusou a versão: tenta uma vez com a versão buscada ao vivo; depois desiste (sem martelar o servidor deles)
@@ -1074,31 +1272,35 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
           tentativas405.set(userId, n);
           if (n <= 1) {
             console.warn(`⚠️ WhatsApp recusou a versão (405) para ${userId}. Nova tentativa com a versão atual em 3s...`);
+            if (pareadaAgora) marcarQueda(userId);
             agendarReconexao(userId, 3000, true);
-          } else if (sessaoPareada) {
+          } else if (sessaoPareada || pareadaAgora) {
             // Aparelho já pareado: não desiste (senão a pessoa precisaria ler o QR de novo); tenta a cada 5 min
             console.error(`❌ Erro 405 persistente para ${userId} (${detalhe}). Nova tentativa em 5 min. Se continuar, atualize o Baileys ou defina WA_VERSION.`);
+            marcarQueda(userId);
             agendarReconexao(userId, 5 * 60 * 1000, true);
           } else {
             console.error(`❌ Erro 405 persistente para ${userId} (${detalhe}). Atualize o Baileys ou defina WA_VERSION no servidor.`);
             sessions.delete(userId);
-            await registrarErroWhatsApp(userId, 'O WhatsApp recusou a conexão agora (erro 405). Tente novamente em alguns minutos.');
+            registrarErroWhatsApp(userId, 'O WhatsApp recusou a conexão agora (erro 405). Tente novamente em alguns minutos.');
           }
 
         } else if (statusCode === DisconnectReason.restartRequired) {
           // Normal logo depois de ler o QR: a conexão precisa reiniciar
+          if (pareadaAgora) marcarQueda(userId);
           agendarReconexao(userId, 1000);
 
         } else {
           const n = (tentativasReconexao.get(userId) || 0) + 1;
           tentativasReconexao.set(userId, n);
 
-          if (!sessaoPareada && n > 6) {
+          if (!sessaoPareada && !pareadaAgora && n > 6) {
             console.warn(`⚠️ Desistindo de conectar ${userId} após ${n - 1} tentativas (Código: ${statusCode}).`);
             sessions.delete(userId);
-            await registrarErroWhatsApp(userId, 'Não foi possível concluir a conexão. Clique em "Gerar QR Code" para tentar de novo.');
+            registrarErroWhatsApp(userId, 'Não foi possível concluir a conexão. Clique em "Gerar QR Code" para tentar de novo.');
           } else {
             // Aparelho já pareado: continua tentando para sempre, com espera crescente (máx. 60s)
+            if (pareadaAgora) marcarQueda(userId);
             const espera = Math.min(5000 * 2 ** (n - 1), 60000);
             console.log(`🔄 Reconectando WhatsApp de ${userId} em ${Math.round(espera / 1000)}s (Código: ${statusCode}, tentativa ${n})...`);
             agendarReconexao(userId, espera);
@@ -1108,6 +1310,10 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     };
 
     sock.ws.on('CB:message', (node) => contarPacoteBruto(userId, node));
+    // Recibos, notificações e status também provam que o WhatsApp está entregando para esta conexão
+    for (const evento of ['CB:receipt', 'CB:notification', 'CB:status']) {
+      sock.ws.on(evento, () => registrarSinal(userId));
+    }
 
     sock.ev.on('messages.upsert', async (evento) => {
       contarEventoRecebido(userId, evento);
@@ -1231,7 +1437,19 @@ async function startWhatsAppForUser(userId, forcarVersaoNova = false) {
     };
 
   } catch (err) {
-    console.error('❌ Erro ao iniciar WhatsApp:', err);
+    console.error(`❌ Erro ao iniciar WhatsApp de ${userId}:`, err);
+    // Sessão já pareada: tenta de novo. Antes desistia aqui em silêncio, e o site seguia "Conectado" com o robô parado.
+    if (!servidorEncerrando && !contasSendoExcluidas.has(userId) && (geracaoSessao.get(userId) || 0) === geracao
+      && sessaoPareadaNoVolume(userId)) {
+      marcarQueda(userId);
+      const n = (tentativasReconexao.get(userId) || 0) + 1;
+      tentativasReconexao.set(userId, n);
+      const espera = Math.min(5000 * 2 ** (n - 1), 60000);
+      console.log(`🔄 Nova tentativa de iniciar o WhatsApp de ${userId} em ${Math.round(espera / 1000)}s...`);
+      agendarReconexao(userId, espera);
+    }
+  } finally {
+    iniciandoConexao.delete(userId);
   }
 }
 
@@ -2990,12 +3208,12 @@ async function restaurarSessoesAtivas() {
     }
     console.log(`♻️ Sessões do WhatsApp restauradas do volume: ${restaurados.size}`);
 
-    // 2) Quem está marcado como conectado mas não tem sessão no volume perdeu a sessão de verdade
-    const usersSnap = await db.collection('users').where('whatsapp_status', '==', 'CONNECTED').get();
+    // 2) Quem está marcado como conectado (ou reconectando) mas não tem sessão no volume perdeu a sessão de verdade
+    const usersSnap = await db.collection('users').where('whatsapp_status', 'in', ['CONNECTED', 'RECONNECTING']).get();
     usersSnap.forEach(doc => {
       if (restaurados.has(doc.id)) return;
       console.warn(`⚠️ ${doc.id} estava conectado, mas não há sessão salva no volume: será preciso ler o QR de novo.`);
-      doc.ref.set({ whatsapp_status: 'DISCONNECTED', whatsapp_qrcode: null }, { merge: true }).catch(() => {});
+      registrarErroWhatsApp(doc.id, 'A conexão do seu WhatsApp não foi encontrada no servidor. Gere um novo QR Code para voltar a usar o robô.');
     });
   } catch (err) {
     console.error('Erro ao restaurar sessões ativas:', err);
