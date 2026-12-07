@@ -8,10 +8,12 @@ import {
   FileText, Clock, CreditCard, Landmark, FolderPlus, QrCode, Users,
   Calendar, ChevronLeft, ChevronRight, AlertTriangle, ShieldAlert,
   TrendingUp, TrendingDown, BrainCircuit, Target, Search, Edit3,
-  Trash2, BellRing, Zap, ArrowRightLeft, Plus, MessageSquare, Send, X, PiggyBank
+  Trash2, BellRing, Zap, ArrowRightLeft, Plus, MessageSquare, Send, X, PiggyBank,
+  ArrowDown, ArrowUp
 } from 'lucide-react';
 import Onboarding from './Onboarding.jsx';
 import ExcluirConta from './ExcluirConta.jsx';
+import { dataLancamento, ordenarExtrato } from './ordenarExtrato.js';
 import {
   PieChart, Pie, Cell, Tooltip, ResponsiveContainer, BarChart, Bar, XAxis, YAxis
 } from 'recharts';
@@ -354,6 +356,16 @@ export default function App() {
   // Filtros de Extrato / Vencimentos / Gráficos
   const [pesquisaExtrato, setPesquisaExtrato] = useState('');
   const [filtroTipoExtrato, setFiltroTipoExtrato] = useState('TODOS');
+  // Ordem do extrato: fica lembrada neste aparelho
+  const [ordemExtrato, setOrdemExtrato] = useState(() => {
+    const [campo, direcao] = (localStorage.getItem('finzap_ordem_extrato') || '').split(':');
+    return { campo: campo === 'LANCAMENTO' ? 'LANCAMENTO' : 'VENCIMENTO', direcao: direcao === 'ASC' ? 'ASC' : 'DESC' };
+  });
+  const mudarOrdemExtrato = (mudanca) => {
+    const nova = { ...ordemExtrato, ...mudanca };
+    setOrdemExtrato(nova);
+    localStorage.setItem('finzap_ordem_extrato', `${nova.campo}:${nova.direcao}`);
+  };
   const [filtroVencNome, setFiltroVencNome] = useState('');
   const [filtroVencCat, setFiltroVencCat] = useState('TODAS');
   const [filtroVencStatus, setFiltroVencStatus] = useState('TODOS');
@@ -2164,7 +2176,7 @@ export default function App() {
       };
     });
 
-  const listaMovimentacaoExtrato = [...transacoesFiltradas, ...faturasConsolidadasNoExtrato]
+  const listaMovimentacaoExtrato = ordenarExtrato([...transacoesFiltradas, ...faturasConsolidadasNoExtrato]
     .filter(item => {
       if (pesquisaExtrato && !item.descricao?.toLowerCase().includes(pesquisaExtrato.toLowerCase()) && !item.categoria?.toLowerCase().includes(pesquisaExtrato.toLowerCase()) && !item.subcategoria?.toLowerCase().includes(pesquisaExtrato.toLowerCase())) {
         return false;
@@ -2174,8 +2186,7 @@ export default function App() {
       if (filtroTipoExtrato === 'CREDITO') return item.metodo === 'CREDITO';
       if (filtroTipoExtrato === 'FATURA') return item.isLinhaFatura || item.metodo === 'PAGAMENTO_FATURA';
       return true;
-    })
-    .sort((a, b) => (b.data_vencimento || '').localeCompare(a.data_vencimento || ''));
+    }), ordemExtrato.campo, ordemExtrato.direcao);
 
   const hojeZeroData = new Date(hojeIso + 'T00:00:00');
   const limite5Dias = new Date(hojeZeroData.getTime() + 5 * 24 * 60 * 60 * 1000);
@@ -3179,6 +3190,29 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+                <div className="flex gap-2 flex-wrap items-center pt-3 border-t border-slate-800">
+                  <span className="text-xs text-slate-400">Ordenar por:</span>
+                  {[
+                    { id: 'LANCAMENTO', label: 'Data de lançamento' },
+                    { id: 'VENCIMENTO', label: 'Data de vencimento' }
+                  ].map(o => (
+                    <button
+                      key={o.id} type="button" aria-pressed={ordemExtrato.campo === o.id}
+                      onClick={() => mudarOrdemExtrato({ campo: o.id })}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${ordemExtrato.campo === o.id ? 'bg-emerald-500 text-slate-950' : 'bg-slate-950 text-slate-400 border border-slate-800'}`}
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button" title="Inverter a ordem"
+                    onClick={() => mudarOrdemExtrato({ direcao: ordemExtrato.direcao === 'DESC' ? 'ASC' : 'DESC' })}
+                    className="px-3 py-1.5 rounded-xl text-xs font-semibold transition bg-slate-950 text-slate-400 border border-slate-800 flex items-center gap-1.5"
+                  >
+                    {ordemExtrato.direcao === 'DESC' ? <ArrowDown className="w-3.5 h-3.5" /> : <ArrowUp className="w-3.5 h-3.5" />}
+                    {ordemExtrato.direcao === 'DESC' ? 'Mais recentes primeiro' : 'Mais antigas primeiro'}
+                  </button>
+                </div>
               </div>
 
               <div className="bg-slate-900/60 backdrop-blur-xl border border-slate-800/80 p-5 rounded-2xl space-y-3 shadow-xl">
@@ -3228,7 +3262,7 @@ export default function App() {
                             )}
                           </p>
                           <p className="text-xs text-slate-400 mt-0.5">
-                            Vencimento/Fatura: <strong>{formatarDataBR(item.data_vencimento)}</strong> • <span className="text-emerald-400 font-medium">{item.categoria} &gt; {item.subcategoria || 'Geral'}</span> • <span className="text-slate-300">{item.cartao_nome ? `Cartão ${item.cartao_nome}` : `${item.metodo} (${item.banco_nome || 'Geral'})`}</span>
+                            {dataLancamento(item) && <>Lançamento: <strong>{formatarDataBR(dataLancamento(item))}</strong> • </>}Vencimento/Fatura: <strong>{formatarDataBR(item.data_vencimento)}</strong> • <span className="text-emerald-400 font-medium">{item.categoria} &gt; {item.subcategoria || 'Geral'}</span> • <span className="text-slate-300">{item.cartao_nome ? `Cartão ${item.cartao_nome}` : `${item.metodo} (${item.banco_nome || 'Geral'})`}</span>
                           </p>
                         </div>
                       </div>
