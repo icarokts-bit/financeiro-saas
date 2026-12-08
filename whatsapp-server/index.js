@@ -1487,6 +1487,24 @@ async function buscarTransacoesDosMeses(userId, meses) {
   return snap.docs.map(d => d.data());
 }
 
+// Conta fixa PARCELADA (ex.: 15x): em qual parcela ela está no mês (AAAA-MM). Mesma conta do site.
+//   parcelas_total = 15 | parcela_inicial = nº da primeira parcela controlada | mes_inicial = mês em que ela vence
+// Retorna null para conta fixa sem fim; senão { numero, total, ativa } (ativa = há parcela nesse mês).
+function parcelaDaContaFixa(cf, anoMes) {
+  const total = Number(cf?.parcelas_total || 0);
+  if (total < 1 || !cf.mes_inicial) return null;
+  const [a1, m1] = cf.mes_inicial.split('-').map(Number);
+  const [a2, m2] = anoMes.split('-').map(Number);
+  const meses = (a2 - a1) * 12 + (m2 - m1);
+  const numero = Number(cf.parcela_inicial || 1) + meses;
+  return { numero, total, ativa: meses >= 0 && numero <= total };
+}
+// Nome com a parcela do mês: "Carro (4/15)"; conta fixa sem fim fica só com o nome
+const nomeComParcela = (cf, anoMes) => {
+  const p = parcelaDaContaFixa(cf, anoMes);
+  return p ? `${cf.nome} (${p.numero}/${p.total})` : cf.nome;
+};
+
 // Monta um bloco de texto por dia que tem algo vencendo: contas fixas ainda não lançadas,
 // contas agendadas em aberto e faturas de cartão com saldo
 function montarLembretesDeVencimento({ janelas, contasFixas, cartoes, transacoes }) {
@@ -1503,13 +1521,14 @@ function montarLembretesDeVencimento({ janelas, contasFixas, cartoes, transacoes
     for (const cf of contasFixas) {
       if (!venceNaData(data, cf.diaVencimento)) continue;
       if (cf.recorrencia === 'CREDITO') continue; // cobrada no cartão: já aparece na fatura
+      if (parcelaDaContaFixa(cf, anoMes)?.ativa === false) continue; // parcelada: ainda não começou ou já terminou
       const jaLancada = doMes.some(t => t.conta_fixa_id === cf.id || semAcento(t.descricao).includes(semAcento(cf.nome)));
       if (jaLancada) continue;
       const receita = cf.tipo === 'RECEITA';
       const etiqueta = cf.recorrencia === 'DEBITO_AUTOMATICO'
         ? (receita ? 'cai na conta' : 'débito automático')
         : (receita ? 'a receber' : 'conta fixa');
-      itens.push(`• ${cf.nome} (${etiqueta}) — *${brl(cf.valorPadrao)}*`);
+      itens.push(`• ${nomeComParcela(cf, anoMes)} (${etiqueta}) — *${brl(cf.valorPadrao)}*`);
     }
 
     // Contas agendadas ainda em aberto que vencem nessa data
@@ -1794,6 +1813,7 @@ setInterval(() => verificarResumoSemanal(), 30 * 60 * 1000);
 //   DEBITO_AUTOMATICO -> no dia do vencimento lança como PAGO no banco escolhido (ou recebido, se receita)
 //   CREDITO           -> no dia do vencimento lança no CARTÃO escolhido (entra na fatura)
 //   LEMBRETE (ou sem o campo) -> só lembra, não lança nada (comportamento antigo)
+// Conta fixa parcelada (parcelas_total) segue o mesmo modo, mas só entre a primeira e a última parcela.
 // ============================================================================
 const RECORRENCIA_HORA = 6; // roda a partir das 6h (Brasília), uma vez por dia
 let ultimoDiaRecorrencias = null;
@@ -1810,8 +1830,11 @@ const dataNoMesIso = (anoMes, dia) => {
 function decidirRecorrencia(cf, hojeIso, jaLancadaNoMes, primeiraVez) {
   const mes = hojeIso.slice(0, 7);
   if (jaLancadaNoMes) return 'nada';
+  const parcela = parcelaDaContaFixa(cf, mes);
+  if (parcela && !parcela.ativa) return 'nada'; // ainda não começou ou já terminou
   const vencimento = dataNoMesIso(mes, cf.diaVencimento);
-  if (primeiraVez && hojeIso > vencimento) return 'pular_mes';
+  // Parcelada: a pessoa escolheu o mês em que começa, então nenhuma parcela é pulada
+  if (!parcela && primeiraVez && hojeIso > vencimento) return 'pular_mes';
   if (cf.recorrencia === 'A_PAGAR') return 'lancar';
   return hojeIso >= vencimento ? 'lancar' : 'esperar';
 }
@@ -1821,7 +1844,9 @@ function montarLancamentoRecorrente(cf, mes, cartoes) {
   const tipo = cf.tipo === 'RECEITA' ? 'RECEITA' : 'DESPESA';
   const vencimento = dataNoMesIso(mes, cf.diaVencimento);
   const base = {
-    descricao: cf.nome,
+    // A parcela vai só no nome: parcela_atual/parcelas_total são das compras parceladas (o resumo semanal
+    // multiplicaria o valor e o recálculo de faturas mudaria o mês)
+    descricao: nomeComParcela(cf, mes),
     valor: Number(cf.valorPadrao || 0),
     tipo,
     categoria: cf.categoria || (tipo === 'RECEITA' ? 'Receita' : 'Contas'),
@@ -2935,7 +2960,11 @@ async function processarMensagemInteligente(userId, textoUsuario, sock, remoteJi
       }
 
       const contasAbertas = transMes.filter(t => t.pago === false);
-      const contaEncontrada = contasAbertas.find(t => txtLimpo.includes(semAcento(t.descricao).toLowerCase()));
+      // "paguei carro" também acha "Carro (4/15)"
+      const contaEncontrada = contasAbertas.find(t => {
+        const nome = semAcento(t.descricao).replace(/\s*\(\d+\/\d+\)\s*$/, '');
+        return nome && txtLimpo.includes(nome);
+      });
       if (contaEncontrada) {
         const metodoBaixa = /debito/i.test(txtLimpo) ? 'DEBITO' : 'PIX';
         if (!bancoInformado) {

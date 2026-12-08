@@ -68,6 +68,24 @@ const comId = (lista) =>
     id: item.id || item.nome || `item_${i}`
   }));
 
+// ===== Conta fixa PARCELADA (ex.: 15x) — mesma conta do servidor (parcelaDaContaFixa) =====
+const somarMeses = (anoMes, n) => {
+  const [a, m] = anoMes.split('-').map(Number);
+  const d = new Date(a, m - 1 + n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+const mesBR = (anoMes) => anoMes.split('-').reverse().join('/');
+// Em qual parcela a conta está no mês. null = conta fixa sem fim; ativa = há parcela nesse mês
+const parcelaDaContaFixa = (cf, anoMes) => {
+  const total = Number(cf?.parcelas_total || 0);
+  if (total < 1 || !cf.mes_inicial) return null;
+  const [a1, m1] = cf.mes_inicial.split('-').map(Number);
+  const [a2, m2] = anoMes.split('-').map(Number);
+  const meses = (a2 - a1) * 12 + (m2 - m1);
+  const numero = Number(cf.parcela_inicial || 1) + meses;
+  return { numero, total, comecou: meses >= 0, ativa: meses >= 0 && numero <= total };
+};
+
 // ===== Reconhecer o cartão/banco citado numa mensagem (mesma lógica do robô do servidor) =====
 const normalizarTexto = (str) => (str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
@@ -386,6 +404,13 @@ export default function App() {
   const [fixaRecorrencia, setFixaRecorrencia] = useState('LEMBRETE');
   const [fixaConta, setFixaConta] = useState('');
   const [fixaCategoria, setFixaCategoria] = useState('Contas');
+  const [fixaParcelada, setFixaParcelada] = useState(false); // false = todo mês, sem fim
+  const [fixaParcelas, setFixaParcelas] = useState('');
+  const [fixaParcelaInicial, setFixaParcelaInicial] = useState('1');
+  const [fixaMesInicial, setFixaMesInicial] = useState(''); // vazio = automático (próximo vencimento)
+  // Próximo vencimento: este mês, ou o mês que vem se o dia já passou
+  const fixaMesEfetivo = fixaMesInicial
+    || somarMeses(hojeIso.slice(0, 7), Number(fixaDia) && Number(fixaDia) < Number(hojeIso.slice(8)) ? 1 : 0);
 
   // Simulador WhatsApp
   const [msgWhats, setMsgWhats] = useState('');
@@ -1008,6 +1033,14 @@ export default function App() {
     if (precisaConta && !conta) {
       return alert(recorrencia === 'CREDITO' ? 'Cadastre um cartão antes de usar a cobrança no cartão.' : 'Cadastre uma conta bancária antes de usar o débito automático.');
     }
+    const totalParcelas = Number(fixaParcelas);
+    const parcelaInicial = Number(fixaParcelaInicial || 1);
+    if (fixaParcelada) {
+      if (!Number.isInteger(totalParcelas) || totalParcelas < 2) return alert('Informe em quantas parcelas (2 ou mais).');
+      if (!Number.isInteger(parcelaInicial) || parcelaInicial < 1 || parcelaInicial > totalParcelas) {
+        return alert(`A próxima parcela precisa ser um número de 1 a ${totalParcelas}.`);
+      }
+    }
     const nova = {
       id: String(Date.now()),
       nome: fixaNome.trim(),
@@ -1017,7 +1050,8 @@ export default function App() {
       recorrencia,
       conta,
       categoria: fixaCategoria || (fixaTipo === 'RECEITA' ? 'Receita' : 'Contas'),
-      subcategoria: 'Geral'
+      subcategoria: 'Geral',
+      ...(fixaParcelada ? { parcelas_total: totalParcelas, parcela_inicial: parcelaInicial, mes_inicial: fixaMesEfetivo } : {})
     };
     const salvouFixa = await tentarSalvar(() =>
       atualizarListaDoUsuario(user.uid, 'contas_fixas', (lista) => [...lista, nova])
@@ -1026,6 +1060,10 @@ export default function App() {
     setFixaNome('');
     setFixaValor('');
     setFixaDia('');
+    setFixaParcelada(false);
+    setFixaParcelas('');
+    setFixaParcelaInicial('1');
+    setFixaMesInicial('');
   };
 
   // Texto curto de como a conta fixa é lançada (mostrado na lista)
@@ -1093,8 +1131,9 @@ export default function App() {
 
   const pagarContaFixaRapido = async (conta) => {
     const diaStr = String(conta.diaVencimento || 10).padStart(2, '0');
+    const parcela = parcelaDaContaFixa(conta, filtroMesAno);
     await addDoc(collection(db, 'users', user.uid, 'transacoes'), {
-      descricao: conta.nome,
+      descricao: parcela ? `${conta.nome} (${parcela.numero}/${parcela.total})` : conta.nome,
       valor: Number(conta.valorPadrao || 0),
       tipo: conta.tipo === 'RECEITA' ? 'RECEITA' : 'DESPESA',
       metodo: 'PIX',
@@ -3487,7 +3526,7 @@ export default function App() {
                 </div>
                 <form onSubmit={adicionarContaFixa} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <input type="text" placeholder="Nome (ex: Aluguel, Salário, Netflix)" value={fixaNome} onChange={e => setFixaNome(e.target.value)} className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
-                  <input type="number" step="0.01" placeholder="Valor (R$)" value={fixaValor} onChange={e => setFixaValor(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                  <input type="number" step="0.01" placeholder={fixaParcelada ? 'Valor da parcela (R$)' : 'Valor (R$)'} value={fixaValor} onChange={e => setFixaValor(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
                   <input type="number" min="1" max="31" placeholder="Dia (ex: 15)" value={fixaDia} onChange={e => setFixaDia(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
 
                   <select value={fixaTipo} onChange={e => { setFixaTipo(e.target.value); setFixaCategoria(e.target.value === 'RECEITA' ? 'Receita' : 'Contas'); if (e.target.value === 'RECEITA' && fixaRecorrencia === 'CREDITO') setFixaRecorrencia('LEMBRETE'); }} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
@@ -3503,6 +3542,35 @@ export default function App() {
                   <select value={fixaCategoria} onChange={e => setFixaCategoria(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
                     {categorias.map(c => <option key={c} value={c}>{c}</option>)}
                   </select>
+
+                  <select aria-label="Duração" value={fixaParcelada ? 'PARCELADO' : 'FIXO'} onChange={e => setFixaParcelada(e.target.value === 'PARCELADO')} className={`${fixaParcelada ? '' : 'sm:col-span-4'} self-end bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200`}>
+                    <option value="FIXO">Fixo (todo mês, sem fim)</option>
+                    <option value="PARCELADO">Parcelado</option>
+                  </select>
+                  {fixaParcelada && (
+                    <>
+                      <label className="text-[10px] text-slate-400 space-y-1">
+                        <span>Quantas parcelas</span>
+                        <input type="number" min="2" max="480" placeholder="Ex: 15" value={fixaParcelas} onChange={e => setFixaParcelas(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                      </label>
+                      <label className="text-[10px] text-slate-400 space-y-1">
+                        <span>Próxima parcela (nº)</span>
+                        <input type="number" min="1" max={fixaParcelas || 480} value={fixaParcelaInicial} onChange={e => setFixaParcelaInicial(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200" />
+                      </label>
+                      <label className="text-[10px] text-slate-400 space-y-1">
+                        <span>Ela vence em</span>
+                        <select value={fixaMesEfetivo} onChange={e => setFixaMesInicial(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
+                          {Array.from({ length: 13 }, (_, i) => somarMeses(hojeIso.slice(0, 7), i)).map(m => <option key={m} value={m}>{mesBR(m)}</option>)}
+                        </select>
+                      </label>
+                      {Number(fixaParcelas) >= 2 && Number(fixaParcelaInicial) >= 1 && Number(fixaParcelaInicial) <= Number(fixaParcelas) && (
+                        <p className="sm:col-span-4 text-[11px] text-emerald-400">
+                          Da parcela {fixaParcelaInicial}/{fixaParcelas} em {mesBR(fixaMesEfetivo)} até a {fixaParcelas}/{fixaParcelas} em {mesBR(somarMeses(fixaMesEfetivo, Number(fixaParcelas) - Number(fixaParcelaInicial)))}
+                          {Number(fixaValor) > 0 && ` • falta ${fixaTipo === 'RECEITA' ? 'receber' : 'pagar'} R$ ${(Number(fixaValor) * (Number(fixaParcelas) - Number(fixaParcelaInicial) + 1)).toFixed(2)}`}
+                        </p>
+                      )}
+                    </>
+                  )}
 
                   {fixaRecorrencia === 'DEBITO_AUTOMATICO' && (
                     <select value={fixaConta || bancos[0]?.nome || ''} onChange={e => setFixaConta(e.target.value)} className="sm:col-span-4 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200">
@@ -3527,15 +3595,23 @@ export default function App() {
                     // Lançada automaticamente "a pagar": a baixa marca ESSE lançamento como pago (não cria outro)
                     const emAberto = doMes.find(t => t.pago === false);
                     const receita = cf.tipo === 'RECEITA';
+                    const parcela = parcelaDaContaFixa(cf, filtroMesAno); // null = fixa, sem fim
                     return (
                       <div key={cf.id} className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <p className="text-xs font-bold text-slate-200">{cf.nome} {receita && <span className="text-[10px] font-semibold text-emerald-400">• receita</span>}</p>
                           <p className="text-[11px] text-slate-400">Todo dia {cf.diaVencimento} • R$ {Number(cf.valorPadrao).toFixed(2)}</p>
+                          {parcela && (
+                            <p className="text-[11px] text-amber-400">
+                              {parcela.ativa ? `Parcela ${parcela.numero}/${parcela.total}` : `Parcelado em ${parcela.total}x`} • última em {mesBR(somarMeses(cf.mes_inicial, parcela.total - Number(cf.parcela_inicial || 1)))}
+                            </p>
+                          )}
                           <p className={`text-[10px] mt-0.5 ${cf.recorrencia && cf.recorrencia !== 'LEMBRETE' ? 'text-emerald-400' : 'text-slate-500'}`}>🔁 {descreverRecorrencia(cf)}</p>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          {jaPaga ? (
+                          {parcela && !parcela.ativa ? (
+                            <span className="text-[11px] text-slate-400 font-semibold bg-slate-800 px-2.5 py-1 rounded-lg">{parcela.comecou ? 'Parcelas encerradas' : `Começa em ${mesBR(cf.mes_inicial)}`}</span>
+                          ) : jaPaga ? (
                             <span className="text-[11px] text-emerald-400 font-semibold bg-emerald-500/10 px-2.5 py-1 rounded-lg">{receita ? 'Recebido no mês' : 'Pago no mês'}</span>
                           ) : emAberto ? (
                             <button onClick={() => clicarDarBaixaConta(emAberto)} className="text-[11px] bg-amber-500 text-slate-950 font-semibold px-2.5 py-1 rounded-lg">Dar Baixa</button>
